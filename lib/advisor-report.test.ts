@@ -1,0 +1,253 @@
+import { describe, it, expect } from 'vitest';
+import { buildAdvisorReport } from '@/lib/advisor-report';
+import type {
+  CoverageGap,
+  ExistingCoverageAnalysis,
+  GapAnalysis,
+  GapStatus,
+  GapType,
+  InsuranceType,
+  ProductMatchingResult,
+  StructuredRequirement,
+  Uncertainty,
+} from '@/lib/types';
+
+/**
+ * M5 AdvisorReport 装配层测试（纯确定性，离线）。
+ * 验证：只读组装 M1-M4 事实，不重判 gap、不编造、不做购买推荐。
+ */
+
+function gap(type: GapType, status: GapStatus, missingInformation: string[] = []): CoverageGap {
+  return { type, status, reason: `reason-${type}`, evidence: [], missingInformation };
+}
+
+function gapAnalysis(gaps: CoverageGap[], overallUncertainty: GapAnalysis['overallUncertainty'] = 'medium'): GapAnalysis {
+  return { gaps, overallUncertainty, notes: [] };
+}
+
+function uncertainty(subject: string, description: string, clarificationQuestion?: string): Uncertainty {
+  return { subject, kind: 'missing', description, clarificationQuestion };
+}
+
+function requirement(uncertainties: Uncertainty[] = []): StructuredRequirement {
+  return {
+    intent: null,
+    profile: {},
+    decisionConstraints: {},
+    userPreferences: {},
+    extractedSignals: [],
+    uncertainties,
+    providedEvidence: [],
+    missingCritical: [],
+  };
+}
+
+function existingAnalysis(
+  insuranceType: InsuranceType | null,
+  matchedNeeds: GapType[],
+  evidence: string[] = [],
+  unknownAreas: string[] = [],
+): ExistingCoverageAnalysis {
+  return {
+    productIdentity: { company: null, productName: null, productVersion: null, insuranceType, evidence },
+    productIdentityStatus: 'unknown',
+    insuranceType,
+    coverageNature: 'commercial',
+    coverageDetails: null,
+    matchedNeeds,
+    unmatchedNeeds: [],
+    unknownAreas,
+    sources: [],
+    researchStatus: 'completed',
+    confidence: 'medium',
+    needsUserClarification: false,
+  };
+}
+
+function matching(unknownAreas: string[] = []): ProductMatchingResult {
+  return {
+    matches: [
+      {
+        productId: 'p1',
+        matchStatus: 'partial',
+        matchedNeeds: ['medical'],
+        unmatchedNeeds: [],
+        constraints: [],
+        evidence: [],
+        unknownAreas,
+      },
+    ],
+    filteredOutProducts: [],
+  };
+}
+
+describe('buildAdvisorReport（Deterministic）', () => {
+  it('1. confirmed gap：计数正确 + label 正确 + relatedInsuranceTypes 正确', () => {
+    const report = buildAdvisorReport(
+      requirement(),
+      gapAnalysis([gap('medical', 'confirmed')]),
+      [],
+      matching(),
+    );
+    expect(report.overview.gapCount).toBe(1);
+    expect(report.overview.confirmedGapCount).toBe(1);
+    expect(report.overview.potentialGapCount).toBe(0);
+    expect(report.gaps[0].label).toBe('医疗保障');
+    expect(report.gaps[0].status).toBe('confirmed');
+    expect(report.gaps[0].relatedInsuranceTypes).toEqual(['医疗险']);
+  });
+
+  it('2. potential / uncertain 不得升级为 confirmed', () => {
+    const report = buildAdvisorReport(
+      requirement(),
+      gapAnalysis([gap('medical', 'potential', ['已有保障情况']), gap('accident', 'uncertain')]),
+      [],
+      matching(),
+    );
+    expect(report.overview.confirmedGapCount).toBe(0);
+    expect(report.overview.potentialGapCount).toBe(1);
+    expect(report.overview.uncertainGapCount).toBe(1);
+    expect(report.gaps.every((g) => g.status !== 'confirmed')).toBe(true);
+  });
+
+  it('3. existing coverage 正确保留，不凭空增加', () => {
+    const ec = [existingAnalysis('医疗险', ['medical'], ['社保'])];
+    const report = buildAdvisorReport(requirement(), gapAnalysis([]), ec, matching());
+    expect(report.overview.hasExistingCoverage).toBe(true);
+    expect(report.existingCoverage).toHaveLength(1);
+    expect(report.existingCoverage[0].insuranceType).toBe('医疗险');
+    expect(report.existingCoverage[0].note).toBe('社保');
+    expect(report.existingCoverage[0].matchedNeeds).toEqual(['medical']);
+  });
+
+  it('4. unknowns：合并 M1/M3/M3.5/M4 且去重', () => {
+    const report = buildAdvisorReport(
+      requirement([uncertainty('年龄', '未说明')]),
+      gapAnalysis([gap('medical', 'potential', ['已有医疗费用保障的保额与充分性'])]),
+      [existingAnalysis('医疗险', [], [], ['产品身份未知'])],
+      matching(['产品保额待补充']),
+    );
+    expect(report.unknowns).toContain('年龄：未说明'); // M1
+    expect(report.unknowns).toContain('已有医疗费用保障的保额与充分性'); // M3
+    expect(report.unknowns).toContain('产品身份未知'); // M3.5
+    expect(report.unknowns).toContain('产品保额待补充'); // M4
+  });
+
+  it('4b. unknowns 去重（重复项只保留一次）', () => {
+    const report = buildAdvisorReport(
+      requirement([uncertainty('年龄', '未说明'), uncertainty('年龄', '未说明')]),
+      gapAnalysis([]),
+      [],
+      matching(),
+    );
+    expect(report.unknowns.filter((x) => x === '年龄：未说明')).toHaveLength(1);
+  });
+
+  it('5. multiple gaps：每个都有正确 label + relatedInsuranceTypes 一一对应', () => {
+    const types: GapType[] = ['medical', 'critical_illness', 'accident', 'life_family_responsibility', 'retirement_long_term'];
+    const expected: Record<GapType, InsuranceType[]> = {
+      medical: ['医疗险'],
+      critical_illness: ['重疾险'],
+      accident: ['意外险'],
+      life_family_responsibility: ['寿险'],
+      retirement_long_term: ['年金险'],
+    };
+    const expectedLabel: Record<GapType, string> = {
+      medical: '医疗保障',
+      critical_illness: '重大疾病保障',
+      accident: '意外保障',
+      life_family_responsibility: '身故/家庭责任保障',
+      retirement_long_term: '养老/长期保障',
+    };
+    const report = buildAdvisorReport(
+      requirement(),
+      gapAnalysis(types.map((t) => gap(t, 'potential'))),
+      [],
+      matching(),
+    );
+    expect(report.gaps).toHaveLength(5);
+    for (const g of report.gaps) {
+      expect(g.label).toBe(expectedLabel[g.type]);
+      expect(g.relatedInsuranceTypes).toEqual(expected[g.type]);
+    }
+  });
+
+  it('6. no gap：gapCount = 0，不生成虚假缺口', () => {
+    const report = buildAdvisorReport(requirement(), gapAnalysis([]), [], matching());
+    expect(report.overview.gapCount).toBe(0);
+    expect(report.gaps).toEqual([]);
+    expect(report.summary).toContain('暂未发现值得进一步关注的保障方向');
+  });
+
+  it('7. 幻觉边界：无推荐/评分/购买导向，无编造', () => {
+    const report = buildAdvisorReport(
+      requirement([uncertainty('年龄', '未说明')]),
+      gapAnalysis([gap('medical', 'confirmed')]),
+      [existingAnalysis('医疗险', ['medical'], ['社保'])],
+      matching(['产品保额待补充']),
+    );
+    const json = JSON.stringify(report);
+    expect(json).not.toMatch(/推荐|购买|评分|matchScore|首选|最适合|应该买/);
+    expect(report).not.toHaveProperty('recommendations');
+    expect(report).not.toHaveProperty('matchScore');
+    expect(report).not.toHaveProperty('purchaseRecommendation');
+  });
+
+  it('8. summary：只含 deterministic 事实，无购买导向', () => {
+    const report = buildAdvisorReport(
+      requirement(),
+      gapAnalysis([gap('medical', 'confirmed'), gap('accident', 'potential')]),
+      [existingAnalysis('医疗险', ['medical'], ['社保'])],
+      matching(),
+    );
+    expect(report.summary).toContain('1 项已有保障');
+    expect(report.summary).toContain('2 个值得进一步关注的保障方向');
+    expect(report.summary).not.toContain('推荐');
+    expect(report.summary).not.toContain('购买');
+  });
+});
+
+describe('buildAdvisorReport —— coverage_gap_check 审计模式（P3-T04 Step 4）', () => {
+  function auditReq(): StructuredRequirement {
+    return { ...requirement(), intent: { kind: 'coverage_gap_check' } };
+  }
+
+  it('audit mode → isCoverageAudit === true', () => {
+    const report = buildAdvisorReport(auditReq(), gapAnalysis([gap('medical', 'uncertain')]), [], matching());
+    expect(report.isCoverageAudit).toBe(true);
+  });
+
+  it('normal mode → isCoverageAudit === false', () => {
+    const report = buildAdvisorReport(requirement(), gapAnalysis([]), [], matching());
+    expect(report.isCoverageAudit).toBe(false);
+  });
+
+  it('audit summary 包含审计语义（已有保障 + 已确认缺口 + 信息不足）', () => {
+    const report = buildAdvisorReport(
+      auditReq(),
+      gapAnalysis([gap('medical', 'confirmed'), gap('accident', 'uncertain')]),
+      [existingAnalysis('医疗险', ['medical'], ['社保'])],
+      matching(),
+    );
+    expect(report.summary).toContain('保障覆盖审计');
+    expect(report.summary).toContain('已有保障');
+    expect(report.summary).toContain('已确认的保障缺口');
+    expect(report.summary).toContain('信息不足');
+  });
+
+  it('audit summary 不判断保额 / 不构成购买建议', () => {
+    const report = buildAdvisorReport(
+      auditReq(),
+      gapAnalysis([gap('medical', 'confirmed')]),
+      [],
+      matching(),
+    );
+    expect(report.summary).not.toMatch(/保额是否足够|补多少|还差多少|应该买|推荐购买|最适合|首选/);
+  });
+
+  it('audit summary 不把 uncertain 表述为 confirmed gap', () => {
+    const report = buildAdvisorReport(auditReq(), gapAnalysis([gap('accident', 'uncertain')]), [], matching());
+    expect(report.summary).toContain('没有发现可确认的保障缺口');
+    expect(report.summary).not.toContain('已确认的保障缺口');
+  });
+});
