@@ -1,10 +1,10 @@
 import type { Product } from '@/lib/types';
 
 /**
- * 样本产品库（Demo / Prototype）
+ * 真实保险产品目录（Real Product Catalog）
  *
  * 数据来源为公开可检索的第三方保险测评 / 对比平台（谱蓝、慧择、沃保等），
- * 以及部分保司公开产品说明书。本库仅用于 AI 保险顾问项目演示。
+ * 以及部分保司公开产品说明书。
  *
  * 数据真实性约定：
  * - 产品名称、承保公司、险种、结构性形态（如「20年保证续保」「一年期」）为
@@ -13,18 +13,18 @@ import type { Product } from '@/lib/types';
  *   一律标记「待补充」，不把第三方测评的参考值当作确定事实。
  * - 多数产品的 `sourceVerified` 为 false（尚未对照官方条款逐项核实）；仅少数已核验关键来源的产品为 true。
  *
- * 公开资料整理，仅用于 AI 保险顾问项目演示，不构成保险购买建议。
+ * 公开资料整理的真实保险产品目录；部分产品字段仍待进一步核验，不构成保险购买建议。
  */
 
-export const DEMO_DISCLAIMER =
-  '公开资料整理，仅用于 AI 保险顾问项目演示，不构成保险购买建议。';
+export const PRODUCT_DISCLAIMER =
+  '公开资料整理的真实保险产品目录，部分产品字段仍待进一步核验，不构成保险购买建议。';
 
 const PENDING_AMOUNT = '待补充（具体保额数字以官方条款为准）';
 const PENDING_PREMIUM = '待补充（具体费率以官方条款为准）';
 const PENDING_CLAUSES: string[] = ['待补充（条款原文以官方条款为准）'];
 const PENDING_EXCLUSIONS: string[] = ['具体免责内容以官方条款为准'];
 
-const NOTE_DEMO = DEMO_DISCLAIMER;
+const PRODUCT_NOTE = PRODUCT_DISCLAIMER;
 
 export const products: Product[] = [
   // ───────────────────────── 寿险（定期寿险） ─────────────────────────
@@ -55,7 +55,7 @@ export const products: Product[] = [
     ],
     source: 'https://www.pulanbx.com/other/232225.html',
     sourceVerified: false,
-    note: NOTE_DEMO,
+    note: PRODUCT_NOTE,
   },
   {
     id: 'term-life-hetai-qingtianzhu-12',
@@ -84,7 +84,7 @@ export const products: Product[] = [
     ],
     source: 'https://www.pulanbx.com/other/232225.html',
     sourceVerified: false,
-    note: NOTE_DEMO,
+    note: PRODUCT_NOTE,
   },
   {
     id: 'term-life-zhongyi-qingtianzhu-12',
@@ -116,7 +116,7 @@ export const products: Product[] = [
     // 与「擎天柱12号一生中意版」的名称对应关系待人工确认，故 sourceVerified 置 false、不填 productUrl。
     source: 'https://gcweb.generalichina.com/u/cms/www/202508/26092112z38i.pdf',
     sourceVerified: false,
-    note: `${NOTE_DEMO} 官方来源 PDF 实际标题为「中意守护挚爱 2.0 定期寿险（互联网专属）」，与本产品名称对应关系待人工确认。`,
+    note: `${PRODUCT_NOTE} 官方来源 PDF 实际标题为「中意守护挚爱 2.0 定期寿险（互联网专属）」，与本产品名称对应关系待人工确认。`,
   },
 
   // ───────────────────────── 重疾险 ─────────────────────────
@@ -149,7 +149,7 @@ export const products: Product[] = [
     ],
     source: 'https://m.huize.com/study/detail-512636.html',
     sourceVerified: false,
-    note: NOTE_DEMO,
+    note: PRODUCT_NOTE,
   },
   {
     id: 'critical-junlong-super-mary-15-2025',
@@ -182,7 +182,7 @@ export const products: Product[] = [
     ],
     source: 'https://m.huize.com/study/detail-512636.html',
     sourceVerified: false,
-    note: NOTE_DEMO,
+    note: PRODUCT_NOTE,
   },
   {
     id: 'critical-kunlun-guardian-3',
@@ -213,7 +213,7 @@ export const products: Product[] = [
     ],
     source: 'https://m.huize.com/study/detail-454071.html',
     sourceVerified: false,
-    note: NOTE_DEMO,
+    note: PRODUCT_NOTE,
   },
 
   // ───────────────────────── 医疗险（百万医疗） ─────────────────────────
@@ -250,7 +250,7 @@ export const products: Product[] = [
     sourceVerified: false,
     // 官方产品详情/投保页（平安健康保险商城），已核验含「平安e生保长期医疗」20年保证续保
     productUrl: 'https://health.pingan.com/health_new/insurance-mall/detail-AM100001056',
-    note: NOTE_DEMO,
+    note: PRODUCT_NOTE,
   },
   {
     id: 'medical-zhongan-zunxiang-esheng-2026',
@@ -283,7 +283,7 @@ export const products: Product[] = [
     sourceVerified: true,
     // 官方产品详情页（众安保险），已实际打开核实为「尊享e生·百万医疗保险2026版」
     productUrl: 'https://m.zhongan.com/gp/91114707',
-    note: NOTE_DEMO,
+    note: PRODUCT_NOTE,
   },
   {
     id: 'medical-taipingyang-landaoyi',
@@ -317,7 +317,7 @@ export const products: Product[] = [
     sourceVerified: true,
     // 官方产品 H5（太平洋健康/太保），已实际打开核实为「蓝医保·长期医疗险保险产品组合」
     productUrl: 'https://h-h5api.cpic.com.cn/product/MM20P2AI/SODS0002-groupweb/',
-    note: NOTE_DEMO,
+    note: PRODUCT_NOTE,
   },
 
   // ───────────────────────── 意外险 ─────────────────────────
@@ -350,7 +350,7 @@ export const products: Product[] = [
     ],
     source: 'https://news.vobao.com/article/1131811294787469064.shtml',
     sourceVerified: false,
-    note: NOTE_DEMO,
+    note: PRODUCT_NOTE,
   },
   {
     id: 'accident-cpic-xiaomifeng-5',
@@ -379,7 +379,7 @@ export const products: Product[] = [
     ],
     source: 'https://news.vobao.com/article/1131811294787469064.shtml',
     sourceVerified: false,
-    note: NOTE_DEMO,
+    note: PRODUCT_NOTE,
   },
   {
     id: 'accident-pingan-xiaowantong-6',
@@ -407,7 +407,7 @@ export const products: Product[] = [
     ],
     source: 'https://news.vobao.com/article/1131811294787469064.shtml',
     sourceVerified: false,
-    note: NOTE_DEMO,
+    note: PRODUCT_NOTE,
   },
 
   // ───────────────────────── 年金险（养老年金） ─────────────────────────
@@ -438,7 +438,7 @@ export const products: Product[] = [
     ],
     source: 'https://m.huize.com/study/detail-477346.html',
     sourceVerified: false,
-    note: NOTE_DEMO,
+    note: PRODUCT_NOTE,
     comparison: {
       paymentMethods: ['待补充（具体以官方条款为准）'],
       paymentTerm: '待补充（具体以官方条款为准）',
@@ -475,7 +475,7 @@ export const products: Product[] = [
     ],
     source: 'https://m.huize.com/study/detail-477346.html',
     sourceVerified: false,
-    note: NOTE_DEMO,
+    note: PRODUCT_NOTE,
     comparison: {
       paymentMethods: ['待补充（具体以官方条款为准）'],
       paymentTerm: '待补充（具体以官方条款为准）',
@@ -517,7 +517,7 @@ export const products: Product[] = [
     // DAT.pdf 尚未直接打开核实，故不填 productUrl、sourceVerified 置 false。
     source: 'http://www.bob-cardif.com/_upload/products_all/shuomingshu/EPB.pdf',
     sourceVerified: false,
-    note: `${NOTE_DEMO} 现有 source（EPB.pdf）与臻享版说明书（DAT.pdf）的对应关系待人工确认，暂未核实。`,
+    note: `${PRODUCT_NOTE} 现有 source（EPB.pdf）与臻享版说明书（DAT.pdf）的对应关系待人工确认，暂未核实。`,
     comparison: {
       paymentMethods: ['待补充（具体以官方条款为准）'],
       paymentTerm: '待补充（具体以官方条款为准）',
