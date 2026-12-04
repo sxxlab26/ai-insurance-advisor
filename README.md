@@ -1,6 +1,10 @@
-# AI Insurance Advisor
+# AI Insurance Advisor · 智能保险需求分析工具
 
 一个面向个人用户的 **AI 保险决策辅助原型**：通过 LLM 进行需求理解与语义匹配，并用确定性规则完成澄清、保障缺口分析、产品匹配与安全边界控制。目标是从「自身保障需求」出发辅助决策，而不是替代保险顾问，也不构成购买建议。
+
+- **在线 Demo**：<https://ai-insurance-advisor.vercel.app/>
+
+本项目为研究生课程「人工智能与数据分析」期末作业，课程报告完整记录了问题定义、目标用户与产品设计、技术方案、风险控制与 Demo 验证过程；报告随课程作业单独提交，不包含在本仓库中。
 
 ---
 
@@ -117,13 +121,13 @@ flowchart LR
 
 | 层 | 技术 |
 |---|---|
-| 前端 | Next.js（App Router）+ React + TypeScript + Tailwind CSS |
+| 前端 | Next.js 16.3.5（App Router）+ React 19.2.8 + TypeScript 5 + Tailwind CSS 4 |
 | 后端 API | Next.js Route Handler（`/api/analyze`），Node.js runtime |
 | LLM | kimi-k3（OpenAI-compatible Chat Completions API），原生 fetch 直连，不引入 SDK |
 | 知识检索 | **minimal local keyword-based knowledge retrieval prototype**：加载本地 Markdown 知识文档，按 frontmatter 标签 + 关键词匹配（**非 embedding / vector RAG**） |
 | 规则引擎 | 纯 TypeScript 确定性函数（澄清、缺口、硬过滤、报告装配、证据闸门） |
 | 编排 | `lib/workflow.ts` 串联 M1 → M5，依赖可注入（测试替换为 mock） |
-| 测试 | Vitest |
+| 测试 | Vitest 3.2.7 |
 
 ---
 
@@ -149,7 +153,14 @@ flowchart LR
 
 ## 7. Frontend Demo
 
-👉 [在线 Demo](https://ai-insurance-advisor.vercel.app/)
+在线 Demo：<https://ai-insurance-advisor.vercel.app/>
+
+### 使用流程
+
+1. **输入需求**：用日常语言描述自身情况（已有保障、家庭责任、想了解的问题）。
+2. **补充澄清信息**：信息不足时，系统一次提出少量关键问题（单选 / 多选 / 是或否 / 自由文本），用户作答即可。
+3. **查看分析报告**：得到「已有保障 / 值得关注的保障方向 / 可以进一步了解 / 下一步」四个区块，每个方向都标明确认状态。
+4. **查看候选产品**：在有限产品库内给出经过前置筛选的候选，不排序、不打分；只有存在可靠详情链接的产品才提供入口。
 
 当前 UI 支持完整交互闭环：
 
@@ -167,14 +178,14 @@ flowchart LR
 
 ## 8. Testing
 
-- 测试框架：Vitest
-- 测试文件：**15** 个（`lib/*.test.ts`，与实现同目录）
-- 测试用例：**317** 个
-- 结果：**317 passed**
+- 测试框架：Vitest 3.2.7
+- 测试文件：**19** 个（`lib/*.test.ts`，与实现同目录）
+- 测试用例：**461** 个
+- 结果：**461 passed**
 - TypeScript 检查：`npx tsc --noEmit` 通过
 - 生产构建：`npm run build` 通过
 
-测试覆盖各模块确定性逻辑（提取归一化、澄清、缺口引擎、硬过滤、报告装配、知识检索）以及 M1→M5 的集成数据流；真实 LLM 路径通过依赖注入替换为 mock，不依赖 API Key。
+测试覆盖各模块确定性逻辑（提取归一化、澄清、缺口引擎、硬过滤、报告装配、知识检索、主体识别与事实合并）以及 M1→M5 的集成数据流；真实 LLM 路径通过依赖注入替换为 mock，不依赖 API Key。
 
 ---
 
@@ -205,8 +216,12 @@ flowchart LR
 │   ├── llm-providers.ts          # 真实 LLM provider 实现
 │   ├── knowledge-base.ts         # 本地关键词知识检索
 │   ├── catalog.ts                # 产品目录读取接口
-│   └── workflow.ts               # M1→M5 编排
-│   └── *.test.ts                 # 15 个测试文件
+│   ├── signal-subject.ts         # 信号主体识别：判断信号说的是「谁」的保障
+│   ├── requirement-snapshot.ts   # 需求快照校验：澄清轮沿用首轮 M1 结果，不重复抽取
+│   ├── coverage-merge.ts         # 已有保障增量合并：补充信息不覆盖既有记录
+│   ├── analyze-payload.ts        # /api/analyze 请求体组装（纯函数，便于测试）
+│   ├── workflow.ts               # M1→M5 编排
+│   └── *.test.ts                 # 19 个测试文件（与实现同目录）
 ├── package.json
 ├── vitest.config.ts
 └── next.config.ts
@@ -215,6 +230,8 @@ flowchart LR
 ---
 
 ## 10. How to Run
+
+环境要求：Node.js 22（开发与验证使用 v22.22.2）、npm 10.9.7。
 
 ```bash
 npm install

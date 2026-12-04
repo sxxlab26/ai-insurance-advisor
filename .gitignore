@@ -40,3 +40,19 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# 内部迭代记录（开发过程文档，不对外公开）
+/reports/
+
+# 课程项目报告（正式版与脱敏版均仅本地留存，随课程作业单独提交，不进入仓库与源码包）
+/项目报告/
+
+# 日志与临时文件
+*.log
+Thumbs.db
+.idea/
+.vscode/
+
+# 由 next dev 自动生成的 agent 规则文件，不属于交付内容
+AGENTS.md
+CLAUDE.md
