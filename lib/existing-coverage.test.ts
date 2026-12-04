@@ -231,11 +231,17 @@ describe('M2 澄清合并 existingCoverage', () => {
     expect(merged.profile.existingCoverage?.value).toEqual([socialSecurity]);
   });
 
-  it('Case3：原非空 + 新答案提供新的已有保障 → 覆盖为新值', () => {
+  /**
+   * P4-S2 语义变更（旧断言锁定的是被修复的缺陷本身）：
+   * 旧行为「原非空 + 新答案提供新的已有保障 → 整表覆盖为新值」会把社保记录直接删掉，
+   * 正是本轮要修的「补充一条 → 其它记录丢失」。现在改为增量合并：
+   * 性质/险种都不同的两条各自独立保留，顺序稳定（原记录在前）。
+   */
+  it('Case3：原非空 + 新答案提供另一类保障 → 两条都保留（不再整表替换）', () => {
     const base = reqWithCoverage([socialSecurity]);
     const newCoverage: ExistingCoverage = { insuranceType: '重疾险', coverageAmount: '50万', coverageNature: 'commercial' };
     const merged = mergeAnswer(base, reqWithCoverage([newCoverage]));
-    expect(merged.profile.existingCoverage?.value).toEqual([newCoverage]);
+    expect(merged.profile.existingCoverage?.value).toEqual([socialSecurity, newCoverage]);
   });
 
   it('Case4：原为空数组 + 新答案空数组 → 仍为空', () => {

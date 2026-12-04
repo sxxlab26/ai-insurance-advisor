@@ -5,9 +5,9 @@
  *
  * 关键边界：
  * - 只做「理解与发现」，不做任何判断 / 推荐 / 计算 / 排名；
- * - API Key 仅从 process.env.ANTHROPIC_API_KEY 读取，绝不写入前端代码或源码常量；
+ * - API Key 仅从 process.env.XINYUN_API_KEY 读取，绝不写入前端代码或源码常量；
  * - 本模块只应被服务端代码 import（后续经 API Route 暴露给前端）；
- * - 使用原生 fetch 直连 Anthropic Messages API，不引入 SDK。
+ * - 使用原生 fetch 直连 OpenAI 兼容的 Chat Completions 接口，不引入 SDK。
  */
 
 import type {
@@ -21,11 +21,13 @@ import type {
   InsuranceType,
   PurchaseGoal,
   RequirementExtractionOutput,
+  StructuredRequirement,
   TracedUserProfile,
   Uncertainty,
   UserIntent,
   UserPreferences,
 } from '@/lib/types';
+import { resolveSignalSubject } from '@/lib/signal-subject';
 
 // ─────────────────────────────────────────────────────────────
 // 常量
@@ -78,6 +80,16 @@ const SYSTEM_PROMPT = `你是「AI 保险需求分析与产品决策支持工具
     - 「我想买重疾险」「我主要担心重大疾病」≠ 明确缺失，绝不能写入 explicitlyMissingCoverage。
     - 「我不清楚有没有重疾险」「好像没有重疾险」等不确定表达 → 不写入（保持未知）。
     - 「没有商业医疗险，但有社保」→ 不把「医疗险」写入 explicitlyMissingCoverage（社保仍是医疗保障）。
+12. 任何信息都要区分「是谁的」：profile.existingCoverage / explicitlyMissingCoverage / purchaseGoal 只描述【用户本人】。
+    - 父母 / 配偶 / 子女等家庭成员的保障（如「父母都有基本医疗保险」「孩子有学平险」）不要写入 profile.existingCoverage，必须写入 extractedSignals 且 subject 用 "family"。
+    - 家庭成员是独立的保障主体，他们的保障不能当作本人已有保障，也不能当作本人的保障缺口。
+    - 同一句话同时包含本人与家庭成员时，分别记录：本人的进结构化字段，家庭成员的进 extractedSignals（subject: "family"）。
+    - 家庭成员的保障信息不要丢弃，它们用于「家庭情况」展示。
+13. extractedSignals 的每条信号必须标注 subject：
+    - "self"：只描述用户本人；
+    - "family"：只描述父母 / 配偶 / 子女等家庭成员，并在 relatedPerson 写明称谓（如 "父母"）；
+    - "unknown"：确实无法判断属于谁。
+    - 一条信号里本人和家庭成员都有 → 拆成两条（各自 subject），不要混写。
 
 ## 输出 JSON 结构
 {
@@ -98,7 +110,7 @@ const SYSTEM_PROMPT = `你是「AI 保险需求分析与产品决策支持工具
     "certaintyPreference": {...}, "cashflowPreference": {...}, "riskTolerance": {...},
     "complexityPreference": {"value": "简单|可接受|无所谓", ...}, "notes": [string]
   },
-  "extractedSignals": [{"content": "...", "category": "...", "evidence": "...", "confidence": "...", "tentative": true}],
+  "extractedSignals": [{"content": "...", "category": "...", "subject": "self|family|unknown", "relatedPerson": "父母（可选）", "evidence": "...", "confidence": "...", "tentative": true}],
   "uncertainties": [{"subject": "...", "kind": "missing|ambiguous|uncertain|multiple_interpretations", "description": "...", "evidence": "...", "clarificationQuestion": "..."}],
   "providedEvidence": ["用户原话..."],
   "missingCritical": ["字段名..."],
@@ -182,6 +194,10 @@ function normalizeStringArray(raw: unknown): string[] {
 function normalizeIntent(raw: unknown): UserIntent | null {
   if (!isRecord(raw)) return null;
   if (raw.kind === 'general_planning') return { kind: 'general_planning' };
+
+  // 保障覆盖审计意图：通常由 applyCoverageGapCheckOverride 确定性写入，LLM 也可能直接输出。
+  // 快照往返（P4-S1）会重新走一遍本归一化，若不识别该枚举，第 2 轮会把审计模式降级为普通分析。
+  if (raw.kind === 'coverage_gap_check') return { kind: 'coverage_gap_check' };
 
   if (raw.kind === 'insurance_type_selection') {
     const t = raw.insuranceType;
@@ -557,6 +573,14 @@ function normalizeExplicitlyMissingCoverage(raw: unknown): ExtractedField<Insura
   if (!isExplicitNegationEvidence(evidence)) return undefined;
   const evidenceText = evidence as string; // isExplicitNegationEvidence 已保证 evidence 非空
 
+  // 家庭成员（父母 / 配偶 / 子女…）的保障缺失不是【本人】的明确缺失。
+  // 证据整体只描述家庭成员（如「孩子没有重疾险」）时丢弃，避免被 M3 当作已确认的本人缺口。
+  // 边界：主体判定只看这段文本；混合表述（「我没有重疾险，家人也没有」）无法拆分险种归属，
+  // 维持原有行为，不在此处扩大拦截范围。
+  if (resolveSignalSubject({ content: evidenceText, evidence: evidenceText }).subject === 'family') {
+    return undefined;
+  }
+
   // 「商业医疗险缺失」≠「医疗保障缺失」：医疗险有社保等非商业来源，不标记为明确缺失
   if (scopedToCommercialMedical(evidenceText)) {
     const idx = types.indexOf('医疗险');
@@ -699,6 +723,13 @@ function normalizeSignals(raw: unknown): ExtractedSignal[] {
     const signal: ExtractedSignal = { content };
     if (typeof item.id === 'string') signal.id = item.id;
     if (typeof item.category === 'string') signal.category = item.category;
+    // 主体标注：只接受合法枚举；缺省 = 未标注（由 M3 按文本确定性判定），不强行补值
+    if (item.subject === 'self' || item.subject === 'family' || item.subject === 'unknown') {
+      signal.subject = item.subject;
+    }
+    if (typeof item.relatedPerson === 'string' && item.relatedPerson.trim().length > 0) {
+      signal.relatedPerson = item.relatedPerson.trim();
+    }
     if (typeof item.evidence === 'string') signal.evidence = item.evidence;
     if (isConfidence(item.confidence)) signal.confidence = item.confidence;
     if (item.tentative === true) signal.tentative = true;
@@ -832,6 +863,34 @@ export function parseExtractionResult(raw: string): RequirementExtractionOutput 
   const obj = extractJsonObject(raw);
   if (!obj) return emptyOutput('LLM 返回内容无法解析为 JSON');
   return normalizeOutput(obj);
+}
+
+/**
+ * 把「已经是 StructuredRequirement 形状」的对象按 M1 的归一化规则重新规范化。
+ *
+ * 用途：需求快照（baseRequirement）复用本模块的字段级归一化，避免为快照另写一套校验。
+ * 边界：只做归一化，不做任何业务判断；不返回 clarificationHints（那是 M1 的过程产物，
+ * 不属于事实，也不应随快照传播）。
+ *
+ * 幂等性：对 M1 自身的输出再跑一次，结果与输入一致 —— profile 只保留已知字段
+ * （因此 collectUnknownProfileSignals 不会二次生成信号），existingCoverage 的
+ * coverageNature 由 (insuranceType, note) 确定性重算，而这两者在输出中已固定。
+ */
+export function normalizeStructuredRequirement(
+  obj: Record<string, unknown>,
+): StructuredRequirement {
+  const out = normalizeOutput(obj);
+  return {
+    intent: out.intent,
+    profile: out.profile,
+    purchaseGoal: out.purchaseGoal,
+    decisionConstraints: out.decisionConstraints,
+    userPreferences: out.userPreferences,
+    extractedSignals: out.extractedSignals,
+    uncertainties: out.uncertainties,
+    providedEvidence: out.providedEvidence,
+    missingCritical: out.missingCritical,
+  };
 }
 
 // ─────────────────────────────────────────────────────────────

@@ -19,12 +19,16 @@
  * - uncertain：风险表达不够明确，仅能弱映射到该领域，证据不足。
  *
  * 不变量（由确定性代码保证）：
- * - 没有风险信号 → 不生成 gap（不造缺口）；
+ * - 没有风险信号、也没有「用户明确表示本人没有该类保障」→ 不生成 gap（不造缺口）；
+ * - 「明确没有某类保障」只负责把该领域纳入分析，单独出现时不会升格为 confirmed；
  * - confirmed 必须有「明确无保障」依据，缺保障信息时不会升格为 confirmed；
- * - 同一领域最多一条 gap（同一风险多次表达合并证据，不重复生成）。
+ * - 同一领域最多一条 gap（同一风险多次表达合并证据，不重复生成）；
+ * - 只有「用户本人」主体的信号参与缺口判断：家庭成员（父母 / 配偶 / 子女…）的
+ *   保障情况不会被当作本人风险，但信息本身保留在需求与报告中。
  */
 
 import { GAP_TYPES } from '@/lib/types';
+import { resolveSignalSubject } from '@/lib/signal-subject';
 import type {
   GapAnalysis,
   GapStatus,
@@ -105,6 +109,14 @@ type CoverageState = 'absent' | 'present' | 'unknown';
 interface Candidate {
   level: SignalLevel;
   evidence: string[];
+  /**
+   * 该领域仅由「用户明确表示本人没有这类保障」（explicitlyMissingCoverage）触发，
+   * 且没有任何风险 / 需求表达。
+   *
+   * 这类候选应当进入保障方向分析（用户确实说了没有），但与「用户表达了风险关注」
+   * 是两件事：不能升格为 confirmed，也不能写成「确认存在缺口」。
+   */
+  missingOnly?: boolean;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -132,12 +144,13 @@ function maskNegatedKeywords(text: string, keywords: string[]): string {
 /**
  * 按 gap 领域做关键词匹配。
  * - 退休/养老领域先遮蔽「赡养」语境：避免「赡养老人」中的「养老」子串被误命中为退休缺口；
+ *   再遮蔽「否定前缀 + 关键词」：避免「暂时没有养老方面的特殊规划」被当成养老风险；
  * - 家庭责任领域先遮蔽「否定前缀 + 关键词」：避免「无子女 / 没有房贷」被误命中为家庭责任。
  */
 function matchesGapKeyword(text: string, gapType: GapType): boolean {
   let t = text;
   if (gapType === 'retirement_long_term') {
-    t = t.replace(/赡养/g, '');
+    t = maskNegatedKeywords(t.replace(/赡养/g, ''), GAP_TYPE_KEYWORDS[gapType]);
   } else if (gapType === 'life_family_responsibility') {
     t = maskNegatedKeywords(t, GAP_TYPE_KEYWORDS[gapType]);
   }
@@ -192,21 +205,78 @@ function collectCandidates(requirement: StructuredRequirement): Record<GapType, 
   }
 
   // 3) extractedSignals：M1 放不进结构化的开放式风险关注
+  //
+  // 保障主体边界（P2）：
+  // - 家庭成员（父母 / 配偶 / 子女…）的保障与风险不参与用户本人的缺口判断；
+  //   信息本身仍保留在 requirement.extractedSignals 与报告的家庭情况中，不删除；
+  // - 同一信号同时包含本人与家庭成员时（mixed），只用本人从句做关键词匹配与取证据，
+  //   避免出现「reason 说用户关注医疗、evidence 却是父母医保」的自相矛盾；
+  // - 文本完全没有第三人称指向（unknown）时按本人语境处理：说话者就是用户本人，
+  //   这类表达（如「怕以后住院花钱」）本就是用户自己的风险关注。
   for (const sig of requirement.extractedSignals) {
-    const text = `${sig.content ?? ''} ${sig.category ?? ''}`;
+    const resolved = resolveSignalSubject(sig);
+    if (resolved.subject === 'family') continue;
+
+    const text =
+      resolved.subject === 'mixed'
+        ? (resolved.selfText ?? '')
+        : `${sig.content ?? ''} ${sig.category ?? ''}`;
+    if (text.trim().length === 0) continue;
+
     const tentative =
       sig.tentative === true || sig.confidence === 'low' || sig.confidence === 'uncertain';
     const level: SignalLevel = tentative ? 'tentative' : 'explicit';
+    const evidence = selfEvidenceOf(sig, resolved);
 
     for (const t of GAP_TYPES) {
       if (matchesGapKeyword(text, t)) {
         candidates[t].level = lift(candidates[t].level, level);
-        addEvidence(candidates[t], sig.evidence ?? sig.content);
+        addEvidence(candidates[t], evidence);
       }
     }
   }
 
+  // 4) profile.explicitlyMissingCoverage：用户明确表示本人没有某类保障
+  //
+  // 这是一条「保障状态」事实（不是「风险表达」），因此：
+  // - 该领域此前没有任何风险信号时，把它纳入分析（missingOnly），否则用户说了「没有重疾险」
+  //   却在报告里完全看不到重疾方向；
+  // - 不把 level 抬到 explicit：用户没说这是他的缺口，不能据此升格为 confirmed；
+  // - 该领域已有风险信号时，只补证据，状态仍走原有「风险 + 无保障 → confirmed」逻辑。
+  // 没提到 ≠ 没有：本分支只读 M1/M2 已确认的明确缺失列表，不做任何文本推断。
+  const missingField = requirement.profile.explicitlyMissingCoverage;
+  const missingList = missingField?.value;
+  if (Array.isArray(missingList)) {
+    for (const missingType of missingList) {
+      const target = INSURANCE_TYPE_TO_GAP_TYPE[missingType];
+      if (!target) continue;
+      if (candidates[target].level === 'none') {
+        candidates[target].missingOnly = true;
+      }
+      addEvidence(candidates[target], missingField?.evidence);
+    }
+  }
+
   return candidates;
+}
+
+/**
+ * 取信号的「本人部分」证据原话。
+ * mixed 信号若 evidence 也包含家庭成员从句，则只保留本人从句，
+ * 防止家庭成员原话被写成本人的风险依据。
+ */
+function selfEvidenceOf(
+  sig: StructuredRequirement['extractedSignals'][number],
+  resolved: ReturnType<typeof resolveSignalSubject>,
+): string | undefined {
+  const raw = sig.evidence;
+  if (!raw) return resolved.selfText ?? sig.content;
+  if (resolved.subject !== 'mixed') return raw;
+
+  const fromEvidence = resolveSignalSubject({ content: raw });
+  if (fromEvidence.subject === 'mixed') return fromEvidence.selfText ?? resolved.selfText ?? undefined;
+  if (fromEvidence.subject === 'family') return resolved.selfText ?? undefined;
+  return raw;
 }
 
 /**
@@ -258,15 +328,33 @@ function coverageInfo(
 // 判定与文案
 // ─────────────────────────────────────────────────────────────
 
-function decideStatus(level: SignalLevel, coverage: CoverageState): GapStatus {
+/**
+ * 判定 gap 状态。
+ * missingOnly：用户只说「没有这类保障」，没有表达风险 / 需求 → 最多到 potential。
+ */
+function decideStatus(
+  level: SignalLevel,
+  coverage: CoverageState,
+  missingOnly = false,
+): GapStatus {
   if (level === 'tentative') return 'uncertain';
+  if (missingOnly) return 'potential'; // 明确缺失但无风险表达 → 不升格为 confirmed
   // level === 'explicit'
   if (coverage === 'absent') return 'confirmed';
   return 'potential'; // coverage === 'present' 或 'unknown'
 }
 
-function buildReason(gapType: GapType, status: GapStatus, coverage: CoverageState): string {
+function buildReason(
+  gapType: GapType,
+  status: GapStatus,
+  coverage: CoverageState,
+  missingOnly = false,
+): string {
   const label = GAP_TYPE_LABEL[gapType];
+  if (missingOnly) {
+    const missingType = GAP_TYPE_TO_INSURANCE_TYPE[gapType];
+    return `用户明确表示本人没有${missingType}，但尚未表达该方向的具体保障需求；暂列为潜在方向，是否构成缺口还需进一步确认。`;
+  }
   switch (status) {
     case 'confirmed':
       return `用户明确表达了${label}风险关注，且明确表示没有相关保障，因此确认存在该领域缺口。`;
@@ -280,8 +368,14 @@ function buildReason(gapType: GapType, status: GapStatus, coverage: CoverageStat
   }
 }
 
-function buildMissing(gapType: GapType, status: GapStatus, coverage: CoverageState): string[] {
+function buildMissing(
+  gapType: GapType,
+  status: GapStatus,
+  coverage: CoverageState,
+  missingOnly = false,
+): string[] {
   const label = GAP_TYPE_LABEL[gapType];
+  if (missingOnly) return [`${label}方向的具体保障需求`];
   switch (status) {
     case 'confirmed':
       return [];
@@ -404,10 +498,11 @@ export function analyzeGaps(requirement: StructuredRequirement): GapAnalysis {
   const gaps: GapAnalysis['gaps'] = [];
   for (const t of GAP_TYPES) {
     const candidate = candidates[t];
-    if (candidate.level === 'none') continue;
+    // 有风险信号，或用户明确说过「没有这类保障」→ 进入分析；其余领域不造缺口
+    if (candidate.level === 'none' && !candidate.missingOnly) continue;
 
     const coverage = coverageInfo(requirement, t);
-    const status = decideStatus(candidate.level, coverage.state);
+    const status = decideStatus(candidate.level, coverage.state, candidate.missingOnly);
     const evidence = [...candidate.evidence];
     // 把已有保障的原话证据并入（confirmed 需同时含「风险表达」与「无保障声明」）
     if (coverage.state !== 'unknown' && coverage.evidence && !evidence.includes(coverage.evidence)) {
@@ -416,9 +511,9 @@ export function analyzeGaps(requirement: StructuredRequirement): GapAnalysis {
     gaps.push({
       type: t,
       status,
-      reason: buildReason(t, status, coverage.state),
+      reason: buildReason(t, status, coverage.state, candidate.missingOnly),
       evidence,
-      missingInformation: buildMissing(t, status, coverage.state),
+      missingInformation: buildMissing(t, status, coverage.state, candidate.missingOnly),
     });
   }
 

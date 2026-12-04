@@ -335,6 +335,14 @@ export interface UserPreferences {
 }
 
 /**
+ * 信号主体：这条信号描述的是「谁」的保障 / 风险。
+ * - self：用户本人；
+ * - family：家庭成员（父母 / 配偶 / 子女等），不得作为用户本人的风险信号；
+ * - unknown：无法判断（缺省时由 M3 按文本确定性判定）。
+ */
+export type SignalSubject = 'self' | 'family' | 'unknown';
+
+/**
  * 开放式信号：AI 发现、但当前结构化字段尚未覆盖的信息。
  * 信号 ≠ 缺口（Gap）、≠ 推荐（Recommendation）、≠ 匹配分（matchScore）。
  */
@@ -345,6 +353,13 @@ export interface ExtractedSignal {
   content: string;
   /** 类别（自由文本，用于分组展示，不强制枚举） */
   category?: string;
+  /**
+   * 信号主体（M1 标注；缺省 = 未标注，由 M3 按文本判定）。
+   * 只有本人信号才能参与用户本人的保障缺口判断。
+   */
+  subject?: SignalSubject;
+  /** 家庭成员称谓（subject = family 时填写，如「父母」） */
+  relatedPerson?: string;
   /** 证据（用户原话） */
   evidence?: string;
   confidence?: Confidence;
@@ -810,6 +825,11 @@ export interface AdvisorReport {
   overview: AdvisorOverview;
   existingCoverage: AdvisorExistingCoverage[];
   gaps: AdvisorGap[];
+  /**
+   * 家庭成员（父母 / 配偶 / 子女等）的保障情况，仅作记录与展示。
+   * 明确不参与用户本人的缺口判断，也不会被算作「用户已有保障」。
+   */
+  familyCoverageNotes: string[];
   /** 合并的信息不足 / 不确定项（去重） */
   unknowns: string[];
   /** 下一步了解方向（非购买建议） */

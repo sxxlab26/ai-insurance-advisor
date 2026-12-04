@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { buildAdvisorReport } from '@/lib/advisor-report';
 import type {
+  Candidate,
   CoverageGap,
   ExistingCoverageAnalysis,
   GapAnalysis,
@@ -249,5 +250,144 @@ describe('buildAdvisorReport —— coverage_gap_check 审计模式（P3-T04 Ste
     const report = buildAdvisorReport(auditReq(), gapAnalysis([gap('accident', 'uncertain')]), [], matching());
     expect(report.summary).toContain('没有发现可确认的保障缺口');
     expect(report.summary).not.toContain('已确认的保障缺口');
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════
+// P3 修复回归：下一步建议必须与实际候选产品一致
+//
+// 真实缺陷：报告写「查看医疗保障相关产品」，但候选产品为 0，
+// 页面显示「暂无可展示的候选产品」，前后矛盾。
+// ═══════════════════════════════════════════════════════════════
+
+function candidate(insuranceType: InsuranceType, matchedNeeds: GapType[], productId = 'p1'): Candidate {
+  return {
+    productId,
+    productName: `测试${insuranceType}`,
+    insuranceType,
+    matchedNeeds,
+    unmatchedNeeds: [],
+    matchStatus: 'matched',
+    evidence: [],
+    unknownAreas: [],
+    relevantProductFacts: {
+      coverage: [],
+      exclusions: [],
+      insurer: '测试保险公司',
+      targetProfile: '',
+      differentiators: [],
+      riskNotes: [],
+      ageRange: null,
+      occupationExclusions: null,
+      availableRegion: null,
+      premium: null,
+      premiumType: null,
+      productVersion: null,
+    },
+  };
+}
+
+describe('buildAdvisorReport —— nextSteps 与候选产品一致（P3 回归）', () => {
+  it('P3-1. 有候选产品 → 下一步提示查看产品，且与该候选方向对应', () => {
+    const report = buildAdvisorReport(
+      requirement(),
+      gapAnalysis([gap('medical', 'potential', ['已有医疗费用保障的保额与充分性'])]),
+      [],
+      matching(),
+      [candidate('医疗险', ['medical'])],
+    );
+    expect(report.nextSteps.some((s) => s.includes('查看') && s.includes('医疗保障'))).toBe(true);
+  });
+
+  it('P3-2. 没有候选产品 → 不出现「查看…产品」', () => {
+    const report = buildAdvisorReport(
+      requirement(),
+      gapAnalysis([gap('medical', 'potential', ['已有医疗费用保障的保额与充分性'])]),
+      [existingAnalysis('医疗险', ['medical'], ['公司补充医疗'])],
+      matching(),
+      [],
+    );
+    expect(report.nextSteps.some((s) => /查看.*产品/.test(s))).toBe(false);
+    expect(report.nextSteps.some((s) => s.includes('核对'))).toBe(true);
+  });
+
+  it('P3-3. 已有保障信息不足 → 引导补充 M3 明确指出缺失的信息', () => {
+    const report = buildAdvisorReport(
+      requirement(),
+      gapAnalysis([gap('medical', 'potential', ['已有保障情况（是否已有医疗费用相关保障）'])]),
+      [],
+      matching(),
+      [],
+    );
+    expect(report.nextSteps.some((s) => s.includes('已有保障情况（是否已有医疗费用相关保障）'))).toBe(true);
+    expect(report.nextSteps.some((s) => /查看.*产品/.test(s))).toBe(false);
+  });
+
+  it('P3-4. 不为产生候选产品而绕过硬过滤：候选为空时即使 M4 有匹配记录也不提示查看产品', () => {
+    const filtered: ProductMatchingResult = {
+      matches: [
+        {
+          productId: 'p1',
+          matchStatus: 'partial',
+          matchedNeeds: ['medical'],
+          unmatchedNeeds: [],
+          constraints: [],
+          evidence: [],
+          unknownAreas: [],
+        },
+      ],
+      filteredOutProducts: [{ productId: 'p2', reason: 'insurance_type_mismatch', evidence: ['需求已被已有保障满足'] }],
+    };
+    const report = buildAdvisorReport(
+      requirement(),
+      gapAnalysis([gap('medical', 'potential')]),
+      [],
+      filtered,
+      [], // 硬过滤后实际候选为 0
+    );
+    expect(report.nextSteps.some((s) => /查看.*产品/.test(s))).toBe(false);
+  });
+
+  it('P3-5. 下一步不改变 gap 状态（potential 不因无候选而升级为 confirmed，也不降级）', () => {
+    const gaps = gapAnalysis([gap('medical', 'potential'), gap('accident', 'uncertain')]);
+    const report = buildAdvisorReport(requirement(), gaps, [], matching(), []);
+    expect(report.gaps.map((g) => `${g.type}:${g.status}`)).toEqual([
+      'medical:potential',
+      'accident:uncertain',
+    ]);
+    expect(report.overview.confirmedGapCount).toBe(0);
+  });
+
+  it('P3-6. 有候选的方向提示查看产品；无候选的方向不提示（混合场景）', () => {
+    const report = buildAdvisorReport(
+      requirement(),
+      gapAnalysis([gap('medical', 'potential'), gap('accident', 'potential')]),
+      [existingAnalysis('医疗险', ['medical'], ['公司补充医疗'])],
+      matching(),
+      [candidate('意外险', ['accident'])],
+    );
+    const text = report.nextSteps.join('｜');
+    expect(text).toContain('查看意外保障相关产品');
+    expect(text).not.toMatch(/查看医疗保障相关产品/);
+  });
+
+  it('P3-7. 家庭成员保障信息进入报告，但不计入本人已有保障', () => {
+    const req: StructuredRequirement = {
+      ...requirement(),
+      extractedSignals: [
+        {
+          content: '父母均有基本医疗保险',
+          category: 'family_situation',
+          subject: 'family',
+          relatedPerson: '父母',
+          evidence: '父母目前都有基本医疗保险',
+        },
+        { content: '我很担心住院费用', evidence: '我很担心住院费用' },
+      ],
+    };
+    const report = buildAdvisorReport(req, gapAnalysis([]), [], matching(), []);
+    expect(report.familyCoverageNotes).toContain('父母均有基本医疗保险');
+    expect(report.existingCoverage).toHaveLength(0);
+    expect(report.overview.hasExistingCoverage).toBe(false);
   });
 });

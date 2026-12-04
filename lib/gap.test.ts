@@ -531,3 +531,497 @@ describe('M3 —— explicitlyMissingCoverage（T07 Step 2）', () => {
     expect(g?.status).not.toBe('confirmed');
   });
 });
+
+// ═══════════════════════════════════════════════════════════════
+// P2 修复回归：保障主体识别（家庭成员保障 ≠ 本人风险）
+//
+// 真实缺陷：用户说「父母目前都有基本医疗保险」，系统仅因信号含「医疗」
+// 就生成 medical/potential，并把父母原话写成本人的风险证据。
+// ═══════════════════════════════════════════════════════════════
+
+describe('M3 —— 保障主体识别（P2 回归）', () => {
+  it('P2-1. 本人医疗风险表达 → 正常识别为本人医疗方向', () => {
+    const a = analyzeGaps(
+      makeReq({
+        extractedSignals: [
+          { content: '我很担心住院和手术的自费部分', evidence: '我很担心住院和手术的自费部分' },
+        ],
+      }),
+    );
+    const g = findGap(a, 'medical');
+    expect(g).toBeTruthy();
+    expect(g?.status).toBe('potential');
+    expect(g?.evidence).toContain('我很担心住院和手术的自费部分');
+  });
+
+  it('P2-2. 只提到父母有医保 → 不生成用户本人的医疗风险信号', () => {
+    const a = analyzeGaps(
+      makeReq({
+        extractedSignals: [
+          {
+            content: '父母均有基本医疗保险',
+            category: 'family_situation',
+            evidence: '父母目前都有基本医疗保险',
+          },
+          {
+            content: '父母是否配置商业保险情况不明',
+            category: 'family_situation',
+            evidence: '但没有详细了解他们是否配置了商业保险',
+            tentative: true,
+          },
+        ],
+      }),
+    );
+    expect(a.gaps).toEqual([]);
+    expect(a.overallUncertainty).toBe('high');
+  });
+
+  it('P2-2b. 父母有医保 + 本人明确没有保障 → 仍不构成本人 confirmed 缺口', () => {
+    const a = analyzeGaps(
+      makeReq({
+        profile: {
+          existingCoverage: field([] as ExistingCoverage[], {
+            source: 'user_statement',
+            evidence: '父母都有医保',
+          }),
+        },
+        extractedSignals: [
+          { content: '父母都有基本医疗保险', category: 'family_situation', evidence: '父母目前都有基本医疗保险' },
+        ],
+      }),
+    );
+    expect(a.gaps).toEqual([]);
+  });
+
+  it('P2-3. 同时提到本人与父母 → 本人方向保留，父母信息不进入本人证据', () => {
+    const a = analyzeGaps(
+      makeReq({
+        extractedSignals: [
+          { content: '我没有商业医疗险，担心住院花钱', evidence: '自己没有购买其他商业保险' },
+          { content: '父母均有基本医疗保险', category: 'family_situation', evidence: '父母目前都有基本医疗保险' },
+        ],
+      }),
+    );
+    const g = findGap(a, 'medical');
+    expect(g).toBeTruthy();
+    const evidence = (g?.evidence ?? []).join('｜');
+    expect(evidence).not.toContain('父母');
+  });
+
+  it('P2-3b. 同一句里既有本人又有父母 → 只用本人从句判断与取证据', () => {
+    const a = analyzeGaps(
+      makeReq({
+        extractedSignals: [
+          {
+            content: '我担心住院费用，父母都有基本医疗保险',
+            evidence: '我担心住院费用，父母都有基本医疗保险',
+          },
+        ],
+      }),
+    );
+    const g = findGap(a, 'medical');
+    expect(g).toBeTruthy();
+    expect((g?.evidence ?? []).join('｜')).not.toContain('父母');
+  });
+
+  it('P2-4. 模型显式标注 subject=family 时，即使文本含「医疗」也不参与本人判断', () => {
+    const a = analyzeGaps(
+      makeReq({
+        extractedSignals: [
+          {
+            content: '家里人都有医疗保障',
+            subject: 'family',
+            relatedPerson: '配偶',
+            evidence: '我配偶有医保',
+          },
+        ],
+      }),
+    );
+    expect(a.gaps).toEqual([]);
+  });
+
+  it('P2-5. 模型把父母保障错标为 subject=self → 文本证据优先，仍按家庭成员处理', () => {
+    const a = analyzeGaps(
+      makeReq({
+        extractedSignals: [
+          {
+            content: '父母都有基本医疗保险',
+            subject: 'self',
+            evidence: '父母目前都有基本医疗保险',
+          },
+        ],
+      }),
+    );
+    expect(a.gaps).toEqual([]);
+  });
+
+  it('P2-6. 未提及的保障不得判定为明确缺失（只可 potential / uncertain）', () => {
+    const a = analyzeGaps(
+      makeReq({
+        purchaseGoal: field('重疾风险保障' as const, { evidence: '我担心得了大病没钱治' }),
+        profile: {
+          existingCoverage: field<ExistingCoverage[]>([
+            { insuranceType: '医疗险', coverageNature: 'commercial', coverageAmount: null },
+          ]),
+        },
+      }),
+    );
+    const g = findGap(a, 'critical_illness');
+    expect(g).toBeTruthy();
+    expect(g?.status).not.toBe('confirmed');
+  });
+
+  it('P2-7. 审计模式下同样不把家庭成员保障当作本人覆盖或风险', () => {
+    const a = analyzeGaps(
+      makeReq({
+        intent: { kind: 'coverage_gap_check' },
+        extractedSignals: [
+          { content: '父母均有基本医疗保险', category: 'family_situation', evidence: '父母目前都有基本医疗保险' },
+        ],
+      }),
+    );
+    expect(a.gaps.some((g) => g.status === 'confirmed')).toBe(false);
+    expect(a.gaps.some((g) => g.type === 'medical' && g.status !== 'uncertain')).toBe(false);
+  });
+});
+
+describe('M3 —— 真实模型输出回归（P2 线上缺陷复现）', () => {
+  /**
+   * 数据来自 2026-12-02 验收时 kimi-k3 对案例输入的真实返回（未做任何改写）：
+   * 用户本人有社保 + 公司补充医疗，信号里只有「父母有基本医疗保险」。
+   * 修复前：medical/potential，reason 说用户关注医疗，evidence 却是父母医保。
+   */
+  const realSignals = [
+    {
+      content: '除公司提供的保险外，自己没有购买其他商业保险（泛指，未指明具体险种）',
+      category: 'coverage_status',
+      evidence: '自己没有购买其他商业保险',
+      confidence: 'high' as const,
+    },
+    {
+      content: '父母均有基本医疗保险',
+      category: 'family_situation',
+      evidence: '父母目前都有基本医疗保险',
+      confidence: 'high' as const,
+    },
+    {
+      content: '父母是否配置商业保险情况不明，用户未详细了解',
+      category: 'family_situation',
+      evidence: '但没有详细了解他们是否配置了商业保险',
+      confidence: 'high' as const,
+      tentative: true,
+    },
+  ];
+
+  const realProfile = {
+    existingCoverage: field<ExistingCoverage[]>(
+      [
+        {
+          insuranceType: '医疗险',
+          coverageNature: 'social_security',
+          coverageAmount: null,
+          note: '公司基本医疗保险',
+        },
+        {
+          insuranceType: '医疗险',
+          coverageNature: 'commercial',
+          coverageAmount: null,
+          note: '公司补充医疗保险',
+        },
+      ],
+      { source: 'user_statement', evidence: '目前公司提供了基本医疗保险和补充医疗保险' },
+    ),
+  };
+
+  it('不再凭父母医保生成用户本人的医疗缺口', () => {
+    const a = analyzeGaps(makeReq({ profile: realProfile, extractedSignals: realSignals }));
+    expect(a.gaps).toEqual([]);
+  });
+
+  it('父母相关原话不会出现在任何 gap 证据中（审计模式同样成立）', () => {
+    const a = analyzeGaps(
+      makeReq({
+        intent: { kind: 'coverage_gap_check' },
+        profile: realProfile,
+        extractedSignals: realSignals,
+      }),
+    );
+    const evidence = a.gaps.flatMap((g) => g.evidence).join('｜');
+    expect(evidence).not.toContain('父母');
+    expect(a.gaps.some((g) => g.status === 'confirmed')).toBe(false);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════
+// P2.1 修复回归（M3）：亲属称谓与 family 标注不得污染本人缺口
+// ═══════════════════════════════════════════════════════════════
+
+describe('M3 —— 亲属称谓不进入本人缺口（P2.1 回归）', () => {
+  it('G1. 「岳父有医保」不生成任何本人缺口', () => {
+    const a = analyzeGaps(
+      makeReq({
+        extractedSignals: [{ content: '岳父有医保', evidence: '岳父有医保' }],
+      }),
+    );
+    expect(a.gaps).toEqual([]);
+  });
+
+  it('G2. 「岳父有医保，但他医疗费压力大」不再生成本人医疗缺口（复测缺陷）', () => {
+    const a = analyzeGaps(
+      makeReq({
+        extractedSignals: [
+          { content: '岳父有医保，但他医疗费压力大', evidence: '岳父有医保，但他医疗费压力大' },
+        ],
+      }),
+    );
+    expect(a.gaps.find((g) => g.type === 'medical')).toBeUndefined();
+    expect(a.gaps.flatMap((g) => g.evidence).join('｜')).not.toContain('岳父');
+  });
+
+  it('G3. 继母 / 公婆 / 外婆 / 侄子的保障信息同样不产生本人缺口', () => {
+    const a = analyzeGaps(
+      makeReq({
+        extractedSignals: [
+          { content: '继母购买了商业保险', evidence: '继母购买了商业保险' },
+          { content: '公公婆婆都有医保', evidence: '公公婆婆都有医保' },
+          { content: '外婆有基本医疗保险', evidence: '外婆有基本医疗保险' },
+          { content: '侄子有医保', evidence: '侄子有医保' },
+        ],
+      }),
+    );
+    expect(a.gaps).toEqual([]);
+  });
+
+  it('G4. 「我担心住院费用，父母都有医保」只用本人从句参与判断', () => {
+    const a = analyzeGaps(
+      makeReq({
+        extractedSignals: [
+          { content: '我担心住院费用，父母都有医保', evidence: '我担心住院费用，父母都有医保' },
+        ],
+      }),
+    );
+    const g = findGap(a, 'medical');
+    expect(g).toBeTruthy();
+    expect(g?.status).toBe('potential');
+    expect((g?.evidence ?? []).join('｜')).not.toContain('父母');
+  });
+
+  it('G5. 「我没有商业保险，但担心住院费用，父母有医保」不丢失本人信息', () => {
+    const a = analyzeGaps(
+      makeReq({
+        extractedSignals: [
+          {
+            content: '我没有商业保险，但担心住院费用，父母有医保',
+            evidence: '我没有商业保险，但担心住院费用，父母有医保',
+          },
+        ],
+      }),
+    );
+    const g = findGap(a, 'medical');
+    expect(g).toBeTruthy();
+    const evidence = (g?.evidence ?? []).join('｜');
+    expect(evidence).toContain('住院');
+    expect(evidence).not.toContain('父母');
+  });
+
+  it('G6. 「我和岳父都有医保」本人部分仍参与判断，但不引入岳父证据', () => {
+    const a = analyzeGaps(
+      makeReq({
+        extractedSignals: [{ content: '我和岳父都有住院经历', evidence: '我和岳父都有住院经历' }],
+      }),
+    );
+    const g = findGap(a, 'medical');
+    expect(g).toBeTruthy();
+    expect((g?.evidence ?? []).join('｜')).not.toContain('岳父');
+  });
+
+  it('G7. 「我需要赡养岳父」仍识别为本人家庭经济责任', () => {
+    const a = analyzeGaps(
+      makeReq({
+        extractedSignals: [{ content: '我需要赡养岳父', evidence: '我需要赡养岳父' }],
+      }),
+    );
+    expect(a.gaps.map((g) => g.type)).toContain('life_family_responsibility');
+  });
+
+  it('G8. 家庭成员保障不得成为本人 confirmed 缺口的依据', () => {
+    const a = analyzeGaps(
+      makeReq({
+        extractedSignals: [
+          { content: '父母都有基本医疗保险', subject: 'family', evidence: '父母都有基本医疗保险' },
+          { content: '岳父有医保', subject: 'family', evidence: '岳父有医保' },
+        ],
+      }),
+    );
+    expect(a.gaps.some((g) => g.status === 'confirmed')).toBe(false);
+    expect(a.gaps).toEqual([]);
+  });
+
+  it('G9. 模型标 family 的混合信号，其本人从句仍可支撑缺口', () => {
+    const a = analyzeGaps(
+      makeReq({
+        extractedSignals: [
+          { content: '我担心住院费用，父母都有医保', subject: 'family', evidence: '我担心住院费用，父母都有医保' },
+        ],
+      }),
+    );
+    const g = findGap(a, 'medical');
+    expect(g).toBeTruthy();
+    expect((g?.evidence ?? []).join('｜')).not.toContain('父母');
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════
+// P1-1 修复回归：明确缺失可独立进入保障方向；「没有规划」≠ 缺口
+//
+// 真实缺陷（2026-12-03 K3 端到端）：M1 已抽出
+// explicitlyMissingCoverage = ["重疾险", "意外险"]，M3 却只产出 retirement_long_term
+// （来自信号「暂时没有养老方面的特殊规划」），重疾 / 意外方向根本没有出现。
+// ═══════════════════════════════════════════════════════════════
+
+/** 2026-12-03 真实响应中的本人画像：社保 + 公司补充医疗，明确没有商业重疾 / 意外 */
+function realSnapshot(overrides: Partial<StructuredRequirement> = {}): StructuredRequirement {
+  return makeReq({
+    profile: {
+      age: field(28),
+      existingCoverage: field<ExistingCoverage[]>(
+        [
+          { insuranceType: '医疗险', coverageNature: 'social_security', coverageAmount: null, note: '社保' },
+          {
+            insuranceType: '医疗险',
+            coverageNature: 'commercial',
+            coverageAmount: null,
+            note: '公司补充医疗保险',
+          },
+        ],
+        { source: 'user_statement', evidence: '已经缴纳社保，公司也提供补充医疗保险' },
+      ),
+      explicitlyMissingCoverage: field<InsuranceType[]>(['重疾险', '意外险'], {
+        source: 'user_statement',
+        evidence: '目前没有单独购买商业重疾险和意外险',
+      }),
+    },
+    extractedSignals: [
+      { content: '有稳定的工资收入', category: 'income', evidence: '有稳定的工资收入' },
+      {
+        content: '暂时没有养老方面的特殊规划',
+        category: 'retirement_planning',
+        evidence: '暂时没有养老方面的特殊规划',
+      },
+      {
+        content: '现阶段诉求是梳理现有保障覆盖、补充缺失信息、了解值得关注的保障方向',
+        category: 'user_intent',
+        evidence: '我想先了解自己现有保障的覆盖情况',
+      },
+    ],
+    ...overrides,
+  });
+}
+
+describe('M3 —— 明确缺失独立触发保障方向（P1-1 回归）', () => {
+  it('P1-1-a. 明确没有商业重疾险 → 重疾方向进入分析，且不升格为 confirmed', () => {
+    const a = analyzeGaps(
+      makeReq({
+        profile: {
+          explicitlyMissingCoverage: field<InsuranceType[]>(['重疾险'], {
+            source: 'user_statement',
+            evidence: '我没有单独购买商业重疾险',
+          }),
+        },
+      }),
+    );
+    const g = findGap(a, 'critical_illness');
+    expect(g).toBeTruthy();
+    // 缺失是明确的（coverage = absent），但用户没表达风险 → 不能报「已确认缺口」
+    expect(g?.status).toBe('potential');
+    expect(g?.status).not.toBe('confirmed');
+    expect(g?.evidence).toContain('我没有单独购买商业重疾险');
+    expect(g?.reason).toContain('没有重疾险');
+    expect(g?.reason).not.toMatch(/确认存在该领域缺口/);
+  });
+
+  it('P1-1-b. 明确没有商业意外险 → 意外方向进入分析', () => {
+    const a = analyzeGaps(
+      makeReq({
+        profile: {
+          explicitlyMissingCoverage: field<InsuranceType[]>(['意外险'], {
+            source: 'user_statement',
+            evidence: '我没有意外险',
+          }),
+        },
+      }),
+    );
+    const g = findGap(a, 'accident');
+    expect(g).toBeTruthy();
+    expect(g?.status).toBe('potential');
+  });
+
+  it('P1-1-c. 真实快照：重疾 / 意外两个方向都出现，养老方向不再凭空出现', () => {
+    const a = analyzeGaps(realSnapshot());
+    const types = typesOf(a.gaps);
+    expect(types).toEqual(expect.arrayContaining(['critical_illness', 'accident']));
+    // 「暂时没有养老方面的特殊规划」是「没有规划」，不是养老风险
+    expect(types).not.toContain('retirement_long_term');
+    // 医疗已有社保 + 公司补充医疗，不应被重新当成缺口
+    expect(types).not.toContain('medical');
+    // 没有明确的家庭责任表达 → 不造家庭责任缺口
+    expect(types).not.toContain('life_family_responsibility');
+  });
+
+  it('P1-1-d. 没有养老方面的特殊规划 → 不产生养老缺口（关键词误触发回归）', () => {
+    for (const content of [
+      '暂时没有养老方面的特殊规划',
+      '暂无退休安排',
+      '还没有养老规划',
+      '目前没有养老计划',
+    ]) {
+      const a = analyzeGaps(
+        makeReq({ extractedSignals: [{ content, category: 'retirement_planning', evidence: content }] }),
+      );
+      expect(typesOf(a.gaps)).not.toContain('retirement_long_term');
+    }
+  });
+
+  it('P1-1-e. 仅未提及重疾险（没有明确缺失）→ 不产生重疾方向，也不产生明确缺失', () => {
+    const a = analyzeGaps(
+      makeReq({
+        profile: {
+          existingCoverage: field<ExistingCoverage[]>([
+            { insuranceType: '医疗险', coverageNature: 'commercial', coverageAmount: null, note: '百万医疗险' },
+          ]),
+        },
+        extractedSignals: [{ content: '有稳定的工资收入', category: 'income', evidence: '有稳定的工资收入' }],
+      }),
+    );
+    expect(typesOf(a.gaps)).not.toContain('critical_illness');
+    expect(a.gaps).toEqual([]);
+  });
+
+  it('P1-1-f. 已有风险 + 明确缺失 → 仍为 confirmed，且两段证据都在', () => {
+    const a = analyzeGaps(
+      realSnapshot({
+        purchaseGoal: field('重疾风险保障' as const, { evidence: '我担心大病导致收入中断' }),
+      }),
+    );
+    const g = findGap(a, 'critical_illness');
+    expect(g?.status).toBe('confirmed');
+    expect(g?.evidence).toContain('我担心大病导致收入中断');
+    expect(g?.evidence).toContain('目前没有单独购买商业重疾险和意外险');
+  });
+
+  it('P1-1-g. 已有社保 + 公司补充医疗不会被删除或改写', () => {
+    const req = realSnapshot();
+    analyzeGaps(req);
+    expect(req.profile.existingCoverage?.value).toHaveLength(2);
+    expect(req.profile.existingCoverage?.value?.map((c) => c.coverageNature)).toEqual([
+      'social_security',
+      'commercial',
+    ]);
+  });
+
+  it('P1-1-h. 审计模式不受影响：明确缺失但无风险表达仍为 uncertain', () => {
+    const a = analyzeGaps(realSnapshot({ intent: { kind: 'coverage_gap_check' } }));
+    const ci = findGap(a, 'critical_illness');
+    expect(ci?.status).toBe('uncertain');
+  });
+});

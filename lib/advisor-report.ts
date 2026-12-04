@@ -6,10 +6,12 @@
  */
 
 import { INSURANCE_TYPE_TO_GAP_TYPE } from '@/lib/gap';
+import { isFamilySignal } from '@/lib/signal-subject';
 import type {
   AdvisorExistingCoverage,
   AdvisorGap,
   AdvisorReport,
+  Candidate,
   ExistingCoverageAnalysis,
   GapAnalysis,
   GapType,
@@ -112,21 +114,87 @@ function buildUnknowns(
   return out;
 }
 
-/** 下一步动作（确定性，面向用户，最多 3 个可执行动作，非购买建议） */
-function buildNextSteps(gaps: GapAnalysis, existingCoverage: ExistingCoverageAnalysis[]): string[] {
-  const steps: string[] = [];
+/**
+ * 该保障缺口方向是否真的有可查看的候选产品。
+ *
+ * 只读取 M4 / M5 的结果，绝不重新计算匹配、也绝不绕过硬过滤：
+ * - 传入 candidates（workflow 实际展示的候选）→ 以它为准，保证「下一步」与页面一致；
+ * - 未传入（如单元测试）→ 退化为按 M4 matches 推导（not_matched / uncertain 不算候选）。
+ */
+function availableProductNeeds(
+  matching: ProductMatchingResult,
+  candidates?: Candidate[],
+): Set<GapType> {
+  const out = new Set<GapType>();
+  if (candidates !== undefined) {
+    for (const c of candidates) {
+      for (const n of c.matchedNeeds) out.add(n);
+      // 展示中的产品本身即代表其险种对应的方向，避免 matchedNeeds 为空时文案与页面脱节
+      const byType = INSURANCE_TYPE_TO_GAP_TYPE[c.insuranceType];
+      if (byType) out.add(byType);
+    }
+    return out;
+  }
+  for (const m of matching.matches) {
+    if (m.matchStatus === 'not_matched' || m.matchStatus === 'uncertain') continue;
+    for (const n of m.matchedNeeds) out.add(n);
+  }
+  return out;
+}
 
-  // 1. 每个保障方向对应一个「查看相关产品」动作（最多 2 个）
-  for (const g of gaps.gaps.slice(0, 2)) {
-    steps.push(`查看${REPORT_GAP_LABEL[g.type]}相关产品`);
+/**
+ * 下一步动作（确定性，面向用户，最多 3 个可执行动作，非购买建议）。
+ *
+ * 与候选产品强一致（P3）：
+ * - 该方向有候选产品 → 提示查看产品的保障责任与免责条款；
+ * - 没有候选产品 → 绝不出现「查看产品」字样，改为核对已有保障范围 / 保额 / 免赔额，
+ *   或提示补充缺失信息；不通过放宽硬过滤来「造出」候选产品。
+ */
+function buildNextSteps(
+  gaps: GapAnalysis,
+  existingCoverage: ExistingCoverageAnalysis[],
+  matching: ProductMatchingResult,
+  candidates?: Candidate[],
+): string[] {
+  const steps: string[] = [];
+  const seen = new Set<string>();
+  const push = (s: string) => {
+    if (seen.has(s)) return;
+    seen.add(s);
+    steps.push(s);
+  };
+
+  const available = availableProductNeeds(matching, candidates);
+  const mentionedInsuranceTypes = new Set<InsuranceType>();
+
+  for (const g of gaps.gaps) {
+    const label = REPORT_GAP_LABEL[g.type];
+
+    if (available.has(g.type)) {
+      push(`查看${label}相关产品的保障责任与免责条款`);
+      for (const t of GAP_TYPE_TO_INSURANCE_TYPES[g.type]) mentionedInsuranceTypes.add(t);
+      continue;
+    }
+
+    const existing = existingCoverage.find(
+      (a) => a.insuranceType !== null && a.matchedNeeds.includes(g.type),
+    );
+    if (existing?.insuranceType) {
+      mentionedInsuranceTypes.add(existing.insuranceType);
+      push(`核对已有${existing.insuranceType}的保障范围、保额与免赔额`);
+      continue;
+    }
+
+    const missing = g.missingInformation[0];
+    push(missing ? `补充${missing}` : `补充${label}的已有保障信息（是否已投保、保额、保障范围）`);
   }
 
-  // 2. 已有商业保障时，提示核对已有保障的保障范围与保额
+  // 已有商业保障时，提示核对已有保障的保障范围与保额（避免与上面的核对动作重复）
   const commercial = existingCoverage.find(
     (a) => a.coverageNature === 'commercial' && a.insuranceType != null,
   );
-  if (commercial && commercial.insuranceType) {
-    steps.push(`进一步核对已有${commercial.insuranceType}的保障范围与保额`);
+  if (commercial?.insuranceType && !mentionedInsuranceTypes.has(commercial.insuranceType)) {
+    push(`进一步核对已有${commercial.insuranceType}的保障范围与保额`);
   }
 
   return steps.slice(0, 3);
@@ -168,12 +236,26 @@ function buildAuditSummary(overview: AdvisorReport['overview'], existingCoverage
   return parts.join('，') + '。';
 }
 
+/** 家庭成员保障情况（来自 M1 家庭成员信号，仅展示，不参与本人缺口判断） */
+function buildFamilyCoverageNotes(requirement: StructuredRequirement): string[] {
+  const out: string[] = [];
+  for (const sig of requirement.extractedSignals) {
+    if (!isFamilySignal(sig)) continue;
+    const note = (sig.content || sig.evidence || '').trim();
+    if (!note || out.includes(note)) continue;
+    out.push(note);
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
 /** M5 装配入口：把 M1-M4 的结构化结果组装成面向用户的 AdvisorReport */
 export function buildAdvisorReport(
   requirement: StructuredRequirement,
   gaps: GapAnalysis,
   existingCoverage: ExistingCoverageAnalysis[],
   matching: ProductMatchingResult,
+  candidates?: Candidate[],
 ): AdvisorReport {
   const isCoverageAudit = requirement.intent?.kind === 'coverage_gap_check';
   const overview = buildOverview(gaps, existingCoverage);
@@ -183,8 +265,9 @@ export function buildAdvisorReport(
     overview,
     existingCoverage: buildExistingCoverage(existingCoverage),
     gaps: buildGaps(gaps),
+    familyCoverageNotes: buildFamilyCoverageNotes(requirement),
     unknowns,
-    nextSteps: buildNextSteps(gaps, existingCoverage),
+    nextSteps: buildNextSteps(gaps, existingCoverage, matching, candidates),
     summary: isCoverageAudit
       ? buildAuditSummary(overview, existingCoverage.length)
       : buildSummary(overview, existingCoverage.length),

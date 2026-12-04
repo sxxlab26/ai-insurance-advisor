@@ -6,9 +6,18 @@
  *
  * 确定性部分：decideClarification（判缺什么）+ mergeAnswer（合并回答）。
  * LLM 部分：applyAnswer（提取用户回答 → 合并）。
+ *
+ * P4-S2：`profile.existingCoverage` 的合并从「整表替换」改为「按条目增量合并」
+ * （普通补充只填空字段 / 明确更正才改写被提到的字段），实现见 lib/coverage-merge.ts。
+ * 其它数组字段（extractedSignals / uncertainties / providedEvidence）语义不变。
  */
 
 import { INSURANCE_TYPES } from '@/lib/types';
+import {
+  detectCorrectionUtterance,
+  mergeExistingCoverageList,
+  type CoverageMergeMode,
+} from '@/lib/coverage-merge';
 import type {
   ClarificationInputType,
   ClarificationQuestion,
@@ -223,14 +232,27 @@ export function decideClarification(
   return questions;
 }
 
+/** 可被「公司 / 保额」回填的条目：商业（非社保）且险种明确 */
+function isDetailableCoverage(entry: ExistingCoverage): boolean {
+  return entry.coverageNature !== 'social_security' && entry.insuranceType != null;
+}
+
 /**
- * 把 M2 采集到的「已有保险所属公司 / 大致保额」回填进第一条商业已有保障条目。
+ * 把 M2 采集到的「已有保险所属公司 / 大致保额」回填进已有保障条目。
+ *
+ * - 普通补充：回填到第一条商业条目，且只填空字段（不覆盖已确认的公司 / 保额）；
+ * - 明确更正：仅在「有且只有一条」可回填条目时改写（无法确定更正的是哪一条时宁可不改），
+ *   其余字段一律保留。
  * 不回填到社保条目、不改变 coverageNature、不新增条目；无商业保障或未提供时原样返回。
+ *
+ * 只使用**本次回答**提供的公司 / 保额：上一轮的值已经落在条目上，反复回写只会
+ * 让旧值盖掉新信息。
  */
 function enrichExistingCoverage(
   coverage: ExtractedField<ExistingCoverage[]> | undefined,
   company: ExtractedField<string | undefined> | undefined,
   amount: ExtractedField<string | undefined> | undefined,
+  mode: CoverageMergeMode = 'supplement',
 ): ExtractedField<ExistingCoverage[]> | undefined {
   const list = coverage?.value;
   if (!Array.isArray(list) || list.length === 0) return coverage;
@@ -241,19 +263,24 @@ function enrichExistingCoverage(
   const amountValue = typeof amountRaw === 'string' && amountRaw.trim() ? amountRaw.trim() : null;
   if (!companyValue && !amountValue) return coverage;
 
-  const idx = list.findIndex((e) => e.coverageNature !== 'social_security' && e.insuranceType != null);
-  if (idx < 0) return coverage;
+  const candidates = list
+    .map((entry, index) => (isDetailableCoverage(entry) ? index : -1))
+    .filter((index) => index >= 0);
+  if (candidates.length === 0) return coverage;
+  // 更正需要定位到具体一条；多条商业保障时无法确定改的是哪一条 → 不猜
+  if (mode === 'correction' && candidates.length > 1) return coverage;
 
+  const idx = candidates[0];
   const target = list[idx];
   const updated: ExistingCoverage = { ...target };
   let changed = false;
-  if (companyValue && !target.company) {
+  if (companyValue && (mode === 'correction' || !target.company)) {
+    if (updated.company !== companyValue) changed = true;
     updated.company = companyValue;
-    changed = true;
   }
-  if (amountValue && !target.coverageAmount) {
+  if (amountValue && (mode === 'correction' || !target.coverageAmount)) {
+    if (updated.coverageAmount !== amountValue) changed = true;
     updated.coverageAmount = amountValue;
-    changed = true;
   }
   if (!changed) return coverage;
 
@@ -262,13 +289,26 @@ function enrichExistingCoverage(
   return { ...coverage, value: newList };
 }
 
+/** mergeAnswer 的可选行为开关 */
+export interface MergeAnswerOptions {
+  /**
+   * 已有保障的合并模式。
+   * 缺省时按回答自带的 evidence（用户原话）判定：命中更正表达 → correction，否则 supplement。
+   */
+  coverageMode?: CoverageMergeMode;
+}
+
 /**
  * 合并用户澄清回答（确定性、纯函数）。
  * 只更新本次明确提供的信息；不确定信息不升级为确定事实；未提供的字段保留原值。
+ *
+ * P4-S2：`profile.existingCoverage` 不再整表替换，改为增量合并 ——
+ * 补充一条保障信息不应删除其他既有记录（详见 lib/coverage-merge.ts）。
  */
 export function mergeAnswer(
   requirement: StructuredRequirement,
   answer: StructuredRequirement,
+  options: MergeAnswerOptions = {},
 ): StructuredRequirement {
   const next: StructuredRequirement = {
     intent: answer.intent ?? requirement.intent,
@@ -283,13 +323,31 @@ export function mergeAnswer(
     missingCritical: [...requirement.missingCritical],
   };
 
+  // 合并模式：显式指定优先；否则看本次回答里保障条目的 evidence（用户原话）
+  const coverageMode: CoverageMergeMode =
+    options.coverageMode ??
+    (detectCorrectionUtterance(answer.profile.existingCoverage?.evidence) ? 'correction' : 'supplement');
+
   // profile：仅覆盖本次明确提供（value 非 null）的字段
   for (const [key, field] of Object.entries(answer.profile)) {
     const f = field as ExtractedField<unknown>;
     if (f && f.value !== null && f.value !== undefined) {
-      // existingCoverage 是「已有保障」事实：澄清回答未提及（空数组）时保留 M1 已提取的原值，
-      // 仅当用户明确补充了新的已有保障（非空数组）时才覆盖，避免把「有保障」误清空成「没有保障」。
-      if (key === 'existingCoverage' && Array.isArray(f.value) && f.value.length === 0) {
+      // existingCoverage 是「已有保障」事实：澄清回答未提及（空数组）时保留 M1 已提取的原值；
+      // 补充 / 更正则按条目增量合并 —— 既不整表替换，也不把「有保障」误清空成「没有保障」。
+      if (key === 'existingCoverage' && Array.isArray(f.value)) {
+        if (f.value.length === 0) continue;
+        const previous = next.profile.existingCoverage;
+        const merged = mergeExistingCoverageList(
+          previous?.value ?? [],
+          f.value as ExistingCoverage[],
+          coverageMode,
+        );
+        next.profile.existingCoverage = {
+          ...f,
+          value: merged,
+          // 保留首次陈述来源，避免一次补充把「用户陈述」升级成别的来源
+          source: previous?.source ?? f.source,
+        };
         continue;
       }
       (next.profile as Record<string, unknown>)[key] = f;
@@ -333,10 +391,12 @@ export function mergeAnswer(
   next.providedEvidence = [...evidenceSet];
 
   // 把 M2 采集到的「已有保险所属公司 / 大致保额」回填进已有保障条目
+  // （只使用本次回答提供的值；更正模式下才允许改写已确认字段）
   next.profile.existingCoverage = enrichExistingCoverage(
     next.profile.existingCoverage,
-    next.profile.existingCoverageCompany,
-    next.profile.existingCoverageAmount,
+    answer.profile.existingCoverageCompany,
+    answer.profile.existingCoverageAmount,
+    coverageMode,
   );
 
   return next;
@@ -501,7 +561,17 @@ const CLARIFICATION_SYSTEM_PROMPT = `你是「AI 保险需求分析与产品决�
 6. 用户纠正 / 补充新值 → 正常提取该字段（value + evidence 原话）。
 7. 严禁输出 gap / severity / priority / matchScore / 推荐。
 8. 输出 JSON 结构与需求提取阶段相同（intent / profile / purchaseGoal / decisionConstraints / userPreferences / extractedSignals / uncertainties / providedEvidence / missingCritical）。
-9. 用户补充已有保障时写入 profile.existingCoverage（每类一条）：社保/医保/补充医疗 → insuranceType 用 "医疗险" + note 保留来源；无法判断险种（如「团险」）→ insuranceType 用 null + note；未说保额 → coverageAmount 用 null；不编造承保公司/产品名/条款。`;
+9. 用户补充已有保障时写入 profile.existingCoverage（每类一条）：社保/医保/补充医疗 → insuranceType 用 "医疗险" + note 保留来源；无法判断险种（如「团险」）→ insuranceType 用 null + note；未说保额 → coverageAmount 用 null；不编造承保公司/产品名/条款。
+10. 区分保障主体：profile.existingCoverage 只写【用户本人】的保障；父母 / 配偶 / 子女等家庭成员的保障写入 extractedSignals（subject: "family"，relatedPerson 写称谓），不要混入本人已有保障。
+11. extractedSignals 每条必须标注 subject（"self" / "family" / "unknown"）；同一句里本人与家庭成员都有 → 拆成两条。
+12. 用户明确更正先前说法（「说错了」「记错了」「不是 A，而是 B」「改成」）时：只输出被更正的那一条保障，并保留能识别它的信息（insuranceType 或 note，用户提过产品名时给 productName）；被更正字段写新值，用户没有重说的字段不要编造（留 null 或省略）。不要为了「补全」而重复输出其它已提过的保障条目。
+13. 普通补充（非更正）同理：只写本次新提到的保障；不要因为补充一条就把之前说过的保障再列一遍。
+14. 用户在本轮回答中明确表示【本人】没有某类保障时，必须写入 profile.explicitlyMissingCoverage（字符串数组，每项只能是五类险种之一），并给出 evidence（用户原话逐字引用）与 confidence。
+    - 只有明确否定才写入：命中「没有 / 没买 / 未购买 / 没配置 / 从来没买过 / 不存在」等表达。
+    - 「不清楚有没有重疾险」「可能没有」「好像没有」「没提到过」「不知道」等不确定或未提及表达 → 不写入（保持未知），可放入 uncertainties。
+    - 不得仅因为用户询问 / 想了解 / 担心某类保障，就推断其没有该保障（「我想买重疾险」「我担心意外」≠ 明确缺失）。
+    - 家庭成员的保障缺失（如「孩子没有重疾险」）不得写入本人 explicitlyMissingCoverage，写入 extractedSignals（subject: "family"）。
+    - 「没有商业医疗险，但有社保」→ 不把「医疗险」写入 explicitlyMissingCoverage（社保仍属医疗保障），可用 note 保留「仅社保」这一事实。`;
 
 /** 把用户对澄清问题的回答合并回需求（结构化确定性写回 + text 走 LLM + 确定性合并） */
 export async function applyAnswer(
@@ -510,6 +580,10 @@ export async function applyAnswer(
 ): Promise<StructuredRequirement> {
   const input = (answerText ?? '').trim();
   if (!input) return requirement;
+
+  // 明确更正 vs 普通补充：只看这句话本身（不做多轮意图状态机）。
+  // 更正只影响「已有保障条目」的字段写入方式，不改变其它字段的合并语义。
+  const coverageMode: CoverageMergeMode = detectCorrectionUtterance(input) ? 'correction' : 'supplement';
 
   // 结构化字段由 M2 的 questions 确定性写回，避免 LLM 猜字段；text 与自由补充继续走 LLM
   const questions = decideClarification(requirement);
@@ -524,9 +598,11 @@ export async function applyAnswer(
 
     const raw = await completeText(CLARIFICATION_SYSTEM_PROMPT, llmInput);
     const extracted = parseExtractionResult(raw);
-    result = mergeAnswer(requirement, extracted);
+    result = mergeAnswer(requirement, extracted, { coverageMode });
   }
 
-  // 结构化写回后置：覆盖 LLM 对同一字段的猜测，保证 canonical 字段以确定性结果为准
-  return patch ? mergeAnswer(result, patch) : result;
+  // 结构化写回后置：覆盖 LLM 对同一字段的猜测，保证 canonical 字段以确定性结果为准。
+  // 注意：控件选项本身不含更正语义，但若整句话是更正（如用户点了「平安」并说明「上次说错了」），
+  // 该值就是用户对对应字段的明确更新 → 同样按本次模式合并。
+  return patch ? mergeAnswer(result, patch, { coverageMode }) : result;
 }

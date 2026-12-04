@@ -145,6 +145,33 @@ describe('applyCoverageGapCheckOverride —— 查缺意图确定性识别（P3-
   });
 });
 
+describe('parseExtractionResult —— intent 归一化（P1-1：快照往返不丢 coverage_gap_check）', () => {
+  it('LLM 直接输出 coverage_gap_check → 保留（不再被归一化成 null）', () => {
+    const out = parseExtractionResult(json({ intent: { kind: 'coverage_gap_check' } }));
+    expect(out.intent).toEqual({ kind: 'coverage_gap_check' });
+  });
+
+  it('其余 intent 的归一化行为不变', () => {
+    expect(parseExtractionResult(json({ intent: { kind: 'general_planning' } })).intent).toEqual({
+      kind: 'general_planning',
+    });
+    expect(
+      parseExtractionResult(json({ intent: { kind: 'insurance_type_selection', insuranceType: '医疗险' } }))
+        .intent,
+    ).toEqual({ kind: 'insurance_type_selection', insuranceType: '医疗险' });
+    expect(
+      parseExtractionResult(json({ intent: { kind: 'product_comparison', productIds: ['a'] } })).intent,
+    ).toEqual({ kind: 'product_comparison', productIds: ['a'] });
+    // 无法归类的意图仍降级为 null（不放宽既有约束）
+    expect(
+      parseExtractionResult(json({ intent: { kind: 'insurance_type_selection', insuranceType: '宠物险' } }))
+        .intent,
+    ).toBeNull();
+    expect(parseExtractionResult(json({ intent: { kind: 'unknown_kind' } })).intent).toBeNull();
+    expect(parseExtractionResult(json({})).intent).toBeNull();
+  });
+});
+
 describe('parseExtractionResult —— profile 字段规范化', () => {
   it('带完整 source/evidence/confidence 的字段被保留', () => {
     const out = parseExtractionResult(
@@ -577,5 +604,180 @@ describe('parseExtractionResult —— explicitlyMissingCoverage（T07 Step 2）
     );
     expect(out.profile.existingCoverage?.value?.[0]?.insuranceType).toBe('医疗险');
     expect(out.profile.explicitlyMissingCoverage).toBeUndefined();
+  });
+});
+
+describe('parseExtractionResult —— M2 明确缺失保障（P2-1）', () => {
+  /**
+   * M2（澄清回答）与 M1 共用同一份解析 / 归一化实现，这里固定 M2 的 JSON 形状
+   * （source 一律 user_confirmed）。测试只能证明「给了正确 JSON 会被正确保留 / 拒绝」，
+   * 不能证明真实模型一定按提示词输出。
+   */
+  function answer(patch: Record<string, unknown>) {
+    return parseExtractionResult(json({ profile: patch }));
+  }
+
+  it('M2-1. 「我没有商业重疾险」→ 明确缺失重疾险，证据为用户原话', () => {
+    const out = answer({
+      explicitlyMissingCoverage: {
+        value: ['重疾险'],
+        source: 'user_confirmed',
+        evidence: '我没有商业重疾险',
+        confidence: 'high',
+      },
+    });
+    expect(out.profile.explicitlyMissingCoverage?.value).toEqual(['重疾险']);
+    expect(out.profile.explicitlyMissingCoverage?.evidence).toBe('我没有商业重疾险');
+    expect(out.profile.explicitlyMissingCoverage?.source).toBe('user_confirmed');
+  });
+
+  it('M2-2. 「我没有意外险」→ 明确缺失意外险；两类同时说 → 两条都保留', () => {
+    const one = answer({
+      explicitlyMissingCoverage: {
+        value: ['意外险'],
+        source: 'user_confirmed',
+        evidence: '我没有意外险',
+        confidence: 'high',
+      },
+    });
+    expect(one.profile.explicitlyMissingCoverage?.value).toEqual(['意外险']);
+
+    const both = answer({
+      explicitlyMissingCoverage: {
+        value: ['重疾险', '意外险'],
+        source: 'user_confirmed',
+        evidence: '我没有商业重疾险，也没有意外险',
+        confidence: 'high',
+      },
+    });
+    expect(both.profile.explicitlyMissingCoverage?.value).toEqual(['重疾险', '意外险']);
+  });
+
+  it('M2-3. 「我不清楚有没有重疾险」→ 不写入（不确定 ≠ 明确没有）', () => {
+    const out = answer({
+      explicitlyMissingCoverage: {
+        value: ['重疾险'],
+        source: 'user_confirmed',
+        evidence: '我不清楚有没有重疾险',
+        confidence: 'high',
+      },
+    });
+    expect(out.profile.explicitlyMissingCoverage).toBeUndefined();
+  });
+
+  it('M2-4. 用户没有提及意外险（输出里没有该字段）→ 不写入', () => {
+    const out = answer({ age: { value: 30, source: 'user_confirmed', confidence: 'high' } });
+    expect(out.profile.explicitlyMissingCoverage).toBeUndefined();
+    expect(out.profile.age?.value).toBe(30);
+  });
+
+  it('M2-5. 「孩子没有重疾险」→ 不写成本人的明确缺失，家庭信息仍留在 signal', () => {
+    const out = parseExtractionResult(
+      json({
+        profile: {
+          explicitlyMissingCoverage: {
+            value: ['重疾险'],
+            source: 'user_confirmed',
+            evidence: '孩子没有重疾险',
+            confidence: 'high',
+          },
+        },
+        extractedSignals: [
+          {
+            content: '孩子没有重疾险',
+            category: 'family_situation',
+            subject: 'family',
+            relatedPerson: '孩子',
+            evidence: '孩子没有重疾险',
+            confidence: 'high',
+          },
+        ],
+      }),
+    );
+    expect(out.profile.explicitlyMissingCoverage).toBeUndefined();
+    expect(out.extractedSignals[0]?.subject).toBe('family');
+    expect(out.extractedSignals[0]?.content).toBe('孩子没有重疾险');
+  });
+
+  it('M2-6. 混合表述「我没有重疾险，家人也没有」→ 仍保留本人缺失（不扩大拦截范围）', () => {
+    const out = answer({
+      explicitlyMissingCoverage: {
+        value: ['重疾险'],
+        source: 'user_confirmed',
+        evidence: '我没有重疾险，家人也没有',
+        confidence: 'high',
+      },
+    });
+    expect(out.profile.explicitlyMissingCoverage?.value).toEqual(['重疾险']);
+  });
+
+  it('M2-7. 「我好像没有意外险」→ 不写入（模糊表达）', () => {
+    const out = answer({
+      explicitlyMissingCoverage: {
+        value: ['意外险'],
+        source: 'user_confirmed',
+        evidence: '我好像没有意外险',
+        confidence: 'medium',
+      },
+    });
+    expect(out.profile.explicitlyMissingCoverage).toBeUndefined();
+  });
+});
+
+describe('parseExtractionResult —— extractedSignals 主体标注（P2 回归）', () => {
+  it('P2-1. 合法 subject / relatedPerson 被保留', () => {
+    const out = parseExtractionResult(
+      json({
+        extractedSignals: [
+          {
+            content: '父母均有基本医疗保险',
+            category: 'family_situation',
+            subject: 'family',
+            relatedPerson: '父母',
+            evidence: '父母目前都有基本医疗保险',
+            confidence: 'high',
+          },
+        ],
+      }),
+    );
+    expect(out.extractedSignals).toEqual([
+      {
+        content: '父母均有基本医疗保险',
+        category: 'family_situation',
+        subject: 'family',
+        relatedPerson: '父母',
+        evidence: '父母目前都有基本医疗保险',
+        confidence: 'high',
+      },
+    ]);
+  });
+
+  it('P2-2. 非法 subject 被丢弃（不写入未知枚举，也不默认成 self）', () => {
+    const out = parseExtractionResult(
+      json({ extractedSignals: [{ content: '父母有医保', subject: 'parents' }] }),
+    );
+    expect(out.extractedSignals).toEqual([{ content: '父母有医保' }]);
+  });
+
+  it('P2-3. 未标注 subject 时不补值（缺省由 M3 按文本判定）', () => {
+    const out = parseExtractionResult(json({ extractedSignals: [{ content: '未来可能出国' }] }));
+    expect(out.extractedSignals).toEqual([{ content: '未来可能出国' }]);
+  });
+
+  it('P2-4. 家庭成员保障不写入 profile.existingCoverage 时保持为空（不臆造本人保障）', () => {
+    const out = parseExtractionResult(
+      json({
+        profile: {},
+        extractedSignals: [
+          {
+            content: '父母均有基本医疗保险',
+            subject: 'family',
+            relatedPerson: '父母',
+            evidence: '父母目前都有基本医疗保险',
+          },
+        ],
+      }),
+    );
+    expect(out.profile.existingCoverage).toBeUndefined();
   });
 });

@@ -13,8 +13,9 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "AI 保险顾问",
-  description: "帮你梳理已有保障与保障缺口，分析结果仅供参考，不构成购买建议",
+  title: "AI 保险顾问 · 保障需求梳理",
+  description:
+    "从个人与家庭的实际情况出发，梳理已有保障、识别信息不足、分析值得关注的保障方向。分析结果仅供参考，不构成购买建议。",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

@@ -1,14 +1,34 @@
 "use client";
 
-import { useState } from "react";
-import type { AdvisorGap, AdvisorReport, Candidate, CandidateSummary, ClarificationQuestion } from "@/lib/types";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import type {
+  AdvisorExistingCoverage,
+  AdvisorGap,
+  AdvisorReport,
+  Candidate,
+  CandidateSummary,
+  ClarificationQuestion,
+  CoverageDetails,
+  ExistingCoverageAnalysis,
+  ProductMatchStatus,
+  StructuredRequirement,
+} from "@/lib/types";
 import { getProductDetailUrl } from "@/lib/product-advisor";
+import { buildAnalyzeBody } from "@/lib/analyze-payload";
 
 /** /api/analyze 返回体的前端投影（只取前端需要的字段，忽略内部结构） */
 type ApiResult = {
   status?: "needs_clarification" | "completed";
+  /** 需求快照：第 1 轮保存下来，第 2 轮原样回传，避免服务端重新执行 M1（P4） */
+  requirement?: StructuredRequirement;
   clarification?: { questions: ClarificationQuestion[] };
   report?: AdvisorReport;
+  /**
+   * M3.5 已有保障调研结果（API 已返回，只读取用）。
+   * report.existingCoverage 只带 insuranceType / note / matchedNeeds，
+   * 承保公司与保额要回到这里取，且必须按「险种 + note 全等」唯一命中才使用。
+   */
+  existingCoverage?: ExistingCoverageAnalysis[];
   advisor?: { candidates: Candidate[]; summary: CandidateSummary };
   error?: string;
 };
@@ -24,26 +44,218 @@ const INSURANCE_TYPE_PURPOSE: Record<string, string> = {
   年金险: "主要用于长期养老或稳定现金流规划。",
 };
 
-/** 保障领域 → 用户向的风险主题（用于「值得关注的保障方向」一句话原因） */
-const GAP_RISK_TOPIC: Record<string, string> = {
-  medical: "住院及医疗费用风险",
-  critical_illness: "重大疾病期间的治疗、康复及收入损失风险",
-  accident: "意外伤害相关风险",
+/** 保障领域 → 用户向的中文短标签（「已覆盖方向」标签用，不参与任何判断） */
+const GAP_NEED_LABEL: Record<string, string> = {
+  medical: "医疗费用",
+  critical_illness: "重大疾病",
+  accident: "意外伤害",
   life_family_responsibility: "家庭经济责任",
-  retirement_long_term: "长期养老保障",
+  retirement_long_term: "长期养老",
 };
 
-/** 由 gap 领域 + status 生成一句自然语言原因（不展示内部 status 徽标 / missingInformation） */
-function gapUserReason(g: AdvisorGap): string {
-  const topic = GAP_RISK_TOPIC[g.type] ?? g.label;
-  if (g.status === "confirmed") {
-    return `你关注${topic}，目前未识别到对应的已有保障，可以重点考虑这一方向。`;
-  }
-  if (g.status === "potential") {
-    return `你关注${topic}，目前尚未明确识别到对应的已有保障，可以进一步了解这一方向。`;
-  }
-  return `可以进一步了解${g.label}相关保障，并结合自身情况确认是否需要。`;
+/** 缺口状态 → 徽标文案（语义来自 M3，不在前端重新判断） */
+const GAP_STATUS_LABEL: Record<string, string> = {
+  confirmed: "已确认",
+  potential: "值得进一步了解",
+  // 曾用「信息尚不明确」，与统计卡 / 「待确认信息」区域同名不同义，改为「信息不足」
+  uncertain: "信息不足",
+};
+
+/** 状态色：琥珀（已确认）/ 蓝（值得了解）/ 中性灰（信息不足），刻意不用红色 */
+const GAP_STATUS_BADGE: Record<string, string> = {
+  confirmed: "bg-amber-50 text-amber-800 ring-amber-200",
+  potential: "bg-sky-50 text-sky-800 ring-sky-200",
+  uncertain: "bg-zinc-100 text-zinc-600 ring-zinc-300",
+};
+
+/**
+ * 仅在 reason 缺失时使用：不断言「有没有保障」，不改变 M3 语义。
+ * 正常情况下页面直接展示 report.gaps[].reason。
+ */
+function gapFallbackReason(g: AdvisorGap): string {
+  if (g.status === "confirmed") return "这一方向的已有保障信息不足，建议先补充确认。";
+  if (g.status === "potential") return "这一方向的信息还不够明确，可以进一步了解。";
+  return "这一方向的信息尚不明确，建议先补充相关信息再判断。";
 }
+
+/** 卡片统一外壳：白底、1px 描边、极轻阴影、统一圆角 */
+const CARD = "rounded-xl border border-zinc-200 bg-white p-6 shadow-[0_1px_2px_rgba(16,24,40,0.04)]";
+
+/** 内层条目的统一外壳：左侧强调线用于区分同险种的多条保障 */
+const ENTRY = "rounded-lg border border-zinc-200 border-l-2 border-l-teal-600/60 bg-zinc-50/60 p-4";
+
+/** 页面容器：统一最大宽度与移动端左右留白 */
+const SHELL = "mx-auto w-full max-w-3xl px-4 sm:px-6";
+
+/** 表单控件统一样式：同一高度、同一描边、同一 focus 反馈 */
+const FIELD =
+  "w-full rounded-lg border border-zinc-300 bg-white px-3 py-2.5 text-sm leading-6 text-zinc-900 transition-colors hover:border-zinc-400 focus:border-teal-700";
+
+/** 可点选项（单选 / 多选 / 是-否）：真实 input 隐藏，胶囊负责视觉 */
+const CHIP =
+  "inline-flex cursor-pointer select-none items-center justify-center rounded-lg border border-zinc-300 bg-white px-3.5 py-2 text-sm text-zinc-700 transition-colors hover:border-zinc-400 peer-checked:border-teal-700 peer-checked:bg-teal-50 peer-checked:font-medium peer-checked:text-teal-900 peer-focus-visible:ring-2 peer-focus-visible:ring-teal-700 peer-focus-visible:ring-offset-2";
+
+/** 「不清楚 / 暂不确定」类选项：虚线描边 + 弱化配色，与业务选项区分 */
+const CHIP_SKIP =
+  "inline-flex cursor-pointer select-none items-center justify-center rounded-lg border border-dashed border-zinc-300 bg-zinc-50 px-3.5 py-2 text-sm text-zinc-500 transition-colors hover:border-zinc-400 peer-checked:border-solid peer-checked:border-zinc-400 peer-checked:bg-zinc-100 peer-checked:font-medium peer-checked:text-zinc-700 peer-focus-visible:ring-2 peer-focus-visible:ring-zinc-500 peer-focus-visible:ring-offset-2";
+
+const BTN_PRIMARY =
+  "inline-flex items-center justify-center gap-2 rounded-lg bg-teal-800 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-teal-900 disabled:cursor-not-allowed disabled:opacity-60";
+
+const BTN_GHOST =
+  "inline-flex items-center justify-center gap-2 rounded-lg border border-zinc-300 bg-white px-4 py-2.5 text-sm text-zinc-600 transition-colors hover:border-zinc-400 hover:text-zinc-900";
+
+/**
+ * 「暂不确定」类选项：只用于视觉降级，不改变任何业务语义。
+ * 命中后该选项仍按原有逻辑处理（single_other 的「不清楚」依旧不写入答案）。
+ */
+const SKIP_OPTIONS = new Set(["不清楚", "暂不确定", "不确定", "说不好", "暂不方便提供"]);
+
+function isSkipOption(option: string): boolean {
+  return SKIP_OPTIONS.has(option.trim());
+}
+
+/** 是否已作答（用于进度展示，只做展示判断，不参与答案组装） */
+function isFilled(q: ClarificationQuestion, value: string | string[] | undefined): boolean {
+  if (Array.isArray(value)) return value.length > 0;
+  return typeof value === "string" && value.trim() !== "";
+}
+
+/**
+ * 该题的当前值是否会被真正写进提交文本。
+ *
+ * 与 buildAnswerText 共用同一判定，避免「进度显示已回答、提交却拼出空串」：
+ * single_other 的「不清楚」表示跳过、「其他」还没填具体内容，两者都不写入答案，
+ * 因此都不算「已回答」。其余题型（含「暂不方便提供」）的值一律原样提交。
+ */
+function isAnswerSent(q: ClarificationQuestion, value: string | string[] | undefined): boolean {
+  if (!isFilled(q, value)) return false;
+  if (typeof value !== "string") return true;
+  if (q.inputType !== "single_other") return true;
+  return value !== "不清楚" && value !== "其他";
+}
+
+/** 主动跳过：选了不会被写入答案的跳过项（single_other 的「不清楚」/ 未填内容的「其他」） */
+function isSkippedAnswer(q: ClarificationQuestion, value: string | string[] | undefined): boolean {
+  return isFilled(q, value) && !isAnswerSent(q, value);
+}
+
+/** 进度口径：已回答 = 会真正提交的题目；已跳过 = 选了跳过项的题目；留空 = 两者都不算 */
+function countAnswerProgress(
+  questions: ClarificationQuestion[],
+  answers: Record<string, string | string[]>,
+): { answered: number; skipped: number } {
+  let answered = 0;
+  let skipped = 0;
+  for (const q of questions) {
+    if (isSkippedAnswer(q, answers[q.field])) skipped += 1;
+    else if (isAnswerSent(q, answers[q.field])) answered += 1;
+  }
+  return { answered, skipped };
+}
+
+/**
+ * 字段 → 主题标签。仅用于帮助阅读，**不参与排序**：
+ * 问题始终按后端返回的顺序渲染，标签随问题逐条出现，不做重排。
+ */
+const FIELD_THEME: Record<string, string> = {
+  age: "基本情况",
+  maritalStatus: "基本情况",
+  childrenCount: "基本情况",
+  hasDependents: "基本情况",
+  hasDebt: "基本情况",
+  incomeBand: "收入与预算",
+  annualPremiumBudget: "收入与预算",
+  budget: "收入与预算",
+  paymentMethod: "收入与预算",
+  existingCoverage: "已有保障",
+  existingCoverageCompany: "已有保障",
+  existingCoverageAmount: "已有保障",
+  occupation: "职业与城市",
+  city: "职业与城市",
+  startAge: "养老规划",
+  lockupTolerance: "养老规划",
+  liquidityNeed: "养老规划",
+};
+
+function themeOf(field: string): string {
+  return FIELD_THEME[field] ?? "其他信息";
+}
+
+/** 首页示例：描述的是保障需求，不含任何具体产品或推荐暗示 */
+const HOME_EXAMPLES: Array<{ short: string; text: string }> = [
+  {
+    short: "有房贷和孩子，想查缺口",
+    text: "我 34 岁，已婚，孩子上小学，家里有房贷。目前只有公司交的社保，几年前买过一份 30 万的重疾险，想看看现在的保障还有哪些缺口。",
+  },
+  {
+    short: "只有社保，先梳理方向",
+    text: "我 28 岁，单身，目前只有社保，收入一般，也没想好先买什么。想先弄清楚自己最需要关注哪方面的保障。",
+  },
+  {
+    short: "个体经营，担心医疗和意外",
+    text: "我 45 岁，自己做小生意，收入不太稳定，没有社保。主要担心生病住院和意外受伤，想了解一下该怎么规划。",
+  },
+];
+
+function Badge({ children, tone }: { children: ReactNode; tone: string }) {
+  return (
+    <span
+      className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium whitespace-nowrap ring-1 ring-inset ${tone}`}
+    >
+      {children}
+    </span>
+  );
+}
+
+/** M3.5 记录里的 note 口径：与 M5 装配 report.note 的取值方式一致（evidence 用「、」拼接） */
+function evidenceNote(a: ExistingCoverageAnalysis): string {
+  return a.productIdentity.evidence.join("、");
+}
+
+/**
+ * 把 report 的已有保障条目对应回 M3.5 调研结果，仅用于补展示承保公司 / 产品名 / 保额。
+ *
+ * 安全约束：只按「险种 + note 全等」定位，且必须**唯一命中**；
+ * 不按下标、不做模糊匹配、不做包含匹配。定位不到或命中多条一律返回 null（不展示），
+ * 宁可少显示，也不把公司和保额挂到错误的记录上。
+ */
+function findCoverageAnalysis(
+  item: AdvisorExistingCoverage,
+  analyses: ExistingCoverageAnalysis[],
+): ExistingCoverageAnalysis | null {
+  if (!item.note) return null;
+  const hits = analyses.filter(
+    (a) => a.insuranceType === item.insuranceType && evidenceNote(a) === item.note,
+  );
+  return hits.length === 1 ? hits[0] : null;
+}
+
+/** 从险种判别联合中取「保额」语义字段：只认 coverageAmount / sumAssured 两个明确等价字段，不猜 */
+function coverageAmountOf(details: CoverageDetails | null): string | null {
+  if (!details) return null;
+  const rec = details as unknown as Record<string, unknown>;
+  for (const key of ["coverageAmount", "sumAssured"]) {
+    const v = rec[key];
+    if (typeof v === "string" && v.trim() !== "") return v.trim();
+  }
+  return null;
+}
+
+/** M4 匹配状态 → 面向用户的说法（不排名、不评分、不给推荐结论） */
+const MATCH_STATUS_LABEL: Record<ProductMatchStatus, string> = {
+  matched: "完全匹配",
+  partial: "部分匹配",
+  uncertain: "待确认",
+  not_matched: "未匹配",
+};
+
+const MATCH_STATUS_BADGE: Record<ProductMatchStatus, string> = {
+  matched: "bg-teal-50 text-teal-800 ring-teal-200",
+  partial: "bg-sky-50 text-sky-800 ring-sky-200",
+  uncertain: "bg-zinc-100 text-zinc-600 ring-zinc-300",
+  not_matched: "bg-zinc-100 text-zinc-600 ring-zinc-300",
+};
 
 /** 字段名 → 中文标签（仅用于把用户选择组装成自然语言 answer 文本，不用于猜测 inputType） */
 const FIELD_LABEL: Record<string, string> = {
@@ -66,90 +278,115 @@ const FIELD_LABEL: Record<string, string> = {
   existingCoverageAmount: "已有保险大致保额",
 };
 
+/**
+ * 单个问题的控件。
+ * - 单选 / 多选 / 是否：统一为可点击胶囊，真实 input 保留（键盘与读屏可用）；
+ * - 文本：与胶囊同高同描边的输入框 / 文本域；
+ * - 「不清楚 / 暂不确定」类选项单独一行、虚线描边，避免与业务选项混在一起。
+ * 输出值结构完全沿用原有约定（string 或 string[]），不改动答案语义。
+ */
 function QuestionControl({
   q,
   value,
   onChange,
+  id,
+  labelId,
+  invalid,
 }: {
   q: ClarificationQuestion;
   value: string | string[] | undefined;
   onChange: (v: string | string[]) => void;
+  /** 文本控件的 id（供 label htmlFor 关联） */
+  id: string;
+  /** 问题文本的 id（供 role=group 的 aria-labelledby 关联） */
+  labelId: string;
+  /** 是否在提交校验中被判定为未填写 */
+  invalid: boolean;
 }) {
+  const describedBy = invalid ? `${id}-error` : undefined;
+
+  /** 选项胶囊（radio / checkbox 共用，差异只在 input 类型） */
+  function chip(
+    option: string,
+    checked: boolean,
+    onPick: () => void,
+    multiple: boolean,
+    skip: boolean,
+  ) {
+    return (
+      <label key={option} className="block">
+        <input
+          type={multiple ? "checkbox" : "radio"}
+          name={q.field}
+          value={option}
+          checked={checked}
+          onChange={onPick}
+          className="peer sr-only"
+        />
+        <span className={skip ? CHIP_SKIP : CHIP}>{option}</span>
+      </label>
+    );
+  }
+
   if (q.inputType === "boolean") {
     const current = typeof value === "string" ? value : "";
     return (
-      <div className="mt-2 flex gap-3">
-        {["是", "否"].map((opt) => (
-          <label key={opt} className="flex items-center gap-1.5 text-sm">
-            <input
-              type="radio"
-              name={q.field}
-              checked={current === opt}
-              onChange={() => onChange(opt)}
-              className="accent-zinc-900"
-            />
-            {opt}
-          </label>
-        ))}
+      <div role="group" aria-labelledby={labelId} className="mt-2 flex flex-wrap gap-2">
+        {["是", "否"].map((opt) =>
+          chip(opt, current === opt, () => onChange(opt), false, false),
+        )}
       </div>
     );
   }
 
-  if (q.inputType === "single" && q.options) {
+  if ((q.inputType === "single" || q.inputType === "single_other") && q.options) {
     const current = typeof value === "string" ? value : "";
-    return (
-      <select
-        value={current}
-        onChange={(e) => onChange(e.target.value)}
-        className="mt-2 w-full rounded-lg border border-zinc-200 p-2 text-sm focus:border-zinc-400 focus:outline-none"
-      >
-        <option value="">请选择…</option>
-        {q.options.map((opt) => (
-          <option key={opt} value={opt}>
-            {opt}
-          </option>
-        ))}
-      </select>
-    );
-  }
+    const options = q.options;
+    const concrete = options.filter((o) => !isSkipOption(o) && o !== "其他");
+    const skip = options.filter(isSkipOption);
+    const allowOther = q.inputType === "single_other";
+    // 「其他」下自由输入：当前值既不是预设选项，也不是跳过项，也不是「其他」本身
+    const isCustomText =
+      current !== "" &&
+      current !== "其他" &&
+      !options.includes(current) &&
+      !isSkipOption(current);
+    const otherSelected = allowOther && (current === "其他" || isCustomText);
+    const showText = otherSelected;
+    const textValue = isCustomText ? current : "";
 
-  if (q.inputType === "single_other" && q.options) {
-    const current = typeof value === "string" ? value : "";
-    const isConcrete = q.options.includes(current);
-    // 「其他」时展示文本框；「不清楚」是跳过项（不写入答案）。
-    const selectValue = current === ""
-      ? ""
-      : isConcrete
-        ? current
-        : current === "不清楚"
-          ? "不清楚"
-          : "其他";
-    const showText = selectValue === "其他";
-    const textValue = !isConcrete && current !== "" && current !== "其他" && current !== "不清楚" ? current : "";
     return (
-      <div className="mt-2 space-y-2">
-        <select
-          value={selectValue}
-          onChange={(e) => onChange(e.target.value)}
-          className="w-full rounded-lg border border-zinc-200 p-2 text-sm focus:border-zinc-400 focus:outline-none"
-        >
-          <option value="">请选择…</option>
-          {q.options.map((opt) => (
-            <option key={opt} value={opt}>
-              {opt}
-            </option>
-          ))}
-          {!q.options.includes("其他") && <option value="其他">其他</option>}
-          {!q.options.includes("不清楚") && <option value="不清楚">不清楚</option>}
-        </select>
+      <div
+        role="group"
+        aria-labelledby={labelId}
+        aria-describedby={describedBy}
+        className="mt-2 space-y-2"
+      >
+        <div className="flex flex-wrap gap-2">
+          {concrete.map((opt) =>
+            chip(opt, current === opt, () => onChange(opt), false, false),
+          )}
+          {allowOther && chip("其他", otherSelected, () => onChange("其他"), false, false)}
+        </div>
+        {skip.length > 0 && (
+          <div className="flex flex-wrap gap-2 border-t border-dashed border-zinc-200 pt-2">
+            {skip.map((opt) => chip(opt, current === opt, () => onChange(opt), false, true))}
+          </div>
+        )}
         {showText && (
           <input
             type="text"
             value={textValue}
-            onChange={(e) => onChange(e.target.value)}
-            placeholder="请输入…"
-            className="w-full rounded-lg border border-zinc-200 p-2 text-sm focus:border-zinc-400 focus:outline-none"
+            onChange={(e) => onChange(e.target.value === "" ? "其他" : e.target.value)}
+            placeholder="请填写具体内容"
+            aria-label="其他内容"
+            className={FIELD}
           />
+        )}
+        {current === "不清楚" && (
+          <p className="text-xs leading-5 text-zinc-500">
+            选择「不清楚」表示这一项暂不提供，AI 会按未知处理。
+          </p>
         )}
       </div>
     );
@@ -157,22 +394,50 @@ function QuestionControl({
 
   if (q.inputType === "multi" && q.options) {
     const current = Array.isArray(value) ? value : [];
+    const concrete = q.options.filter((o) => !isSkipOption(o));
+    const skip = q.options.filter(isSkipOption);
     return (
-      <div className="mt-2 flex flex-wrap gap-3">
-        {q.options.map((opt) => (
-          <label key={opt} className="flex items-center gap-1.5 text-sm">
-            <input
-              type="checkbox"
-              checked={current.includes(opt)}
-              onChange={(e) => {
-                const next = e.target.checked ? [...current, opt] : current.filter((x) => x !== opt);
+      <div
+        role="group"
+        aria-labelledby={labelId}
+        aria-describedby={describedBy}
+        className="mt-2 space-y-2"
+      >
+        <div className="flex flex-wrap gap-2">
+          {concrete.map((opt) =>
+            chip(
+              opt,
+              current.includes(opt),
+              () => {
+                const next = current.includes(opt)
+                  ? current.filter((x) => x !== opt)
+                  : [...current, opt];
                 onChange(next);
-              }}
-              className="accent-zinc-900"
-            />
-            {opt}
-          </label>
-        ))}
+              },
+              true,
+              false,
+            ),
+          )}
+        </div>
+        {skip.length > 0 && (
+          <div className="flex flex-wrap gap-2 border-t border-dashed border-zinc-200 pt-2">
+            {skip.map((opt) =>
+              chip(
+                opt,
+                current.includes(opt),
+                () => {
+                  const next = current.includes(opt)
+                    ? current.filter((x) => x !== opt)
+                    : [...current, opt];
+                  onChange(next);
+                },
+                true,
+                true,
+              ),
+            )}
+          </div>
+        )}
+        <p className="text-xs leading-5 text-zinc-500">可多选，已选的会一起提交。</p>
       </div>
     );
   }
@@ -180,11 +445,14 @@ function QuestionControl({
   // text（含未登记字段兜底）
   return (
     <textarea
+      id={id}
       value={typeof value === "string" ? value : ""}
       onChange={(e) => onChange(e.target.value)}
-      placeholder="请输入…"
+      placeholder="请输入"
       rows={2}
-      className="mt-2 w-full rounded-lg border border-zinc-200 p-3 text-sm focus:border-zinc-400 focus:outline-none"
+      aria-invalid={invalid || undefined}
+      aria-describedby={describedBy}
+      className={`${FIELD} mt-2 resize-y`}
     />
   );
 }
@@ -198,42 +466,105 @@ export default function AdvisorApp() {
   const [notes, setNotes] = useState("");
   const [report, setReport] = useState<AdvisorReport | null>(null);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [candidateSummary, setCandidateSummary] = useState<CandidateSummary | null>(null);
+  /** M3.5 已有保障调研结果：只用于补展示承保公司 / 保额，不参与任何业务判断 */
+  const [coverageAnalyses, setCoverageAnalyses] = useState<ExistingCoverageAnalysis[]>([]);
   const [error, setError] = useState<string | null>(null);
+  /**
+   * 第 1 轮 M1 产物的快照。只在浏览器内存里，不落 localStorage、不进服务端 session。
+   * 第 2 轮随请求回传，服务端据此跳过 M1，避免重新抽取导致已确认事实漂移（P4）。
+   */
+  const [snapshot, setSnapshot] = useState<StructuredRequirement | null>(null);
+  /** 澄清页提交中：表单保持可见，只禁用按钮，避免重复提交 */
+  const [submitting, setSubmitting] = useState(false);
+  /** 澄清页提交失败：就地提示，不清空已填内容 */
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  /** 澄清页提交时的就地提示：区分「一条都没填」与「全都选了跳过项」两种情况 */
+  const [blankError, setBlankError] = useState<{ kind: "empty" | "skipped"; message: string } | null>(null);
+  /** 首页空输入提交提示 */
+  const [emptyInput, setEmptyInput] = useState(false);
+  /** 等待秒数：分析耗时较长时给用户「仍在运行」的反馈 */
+  const [elapsed, setElapsed] = useState(0);
+  /** 同一时刻只允许一个请求（防连点、防回车重复触发） */
+  const inFlight = useRef(false);
 
-  async function analyze(nextInput: string, clarificationAnswer?: string) {
-    setPhase("loading");
+  useEffect(() => {
+    if (phase !== "loading") return;
+    // 只在回调里自增，避免在 effect 体内同步 setState
+    const timer = window.setInterval(() => setElapsed((s) => s + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [phase]);
+
+  async function analyze(
+    nextInput: string,
+    clarificationAnswer?: string,
+    baseRequirement?: StructuredRequirement | null,
+    origin: "start" | "answer" = "start",
+  ) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    if (origin === "start") {
+      setElapsed(0);
+      setPhase("loading");
+    } else {
+      setSubmitting(true);
+    }
     setError(null);
+    setSubmitError(null);
+    setBlankError(null);
     try {
       const res = await fetch("/api/analyze", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ input: nextInput, clarificationAnswer }),
+        body: JSON.stringify(buildAnalyzeBody(nextInput, clarificationAnswer, baseRequirement)),
       });
       const data = (await res.json()) as ApiResult;
       if (!res.ok || data.error) {
-        setError(data.error ?? "请求失败，请稍后重试");
-        setPhase("error");
+        const message = data.error ?? "请求失败，请稍后重试";
+        // 澄清页失败：留在原页面，已填答案与补充说明全部保留，可直接重试
+        if (origin === "answer") {
+          setSubmitError(message);
+        } else {
+          setError(message);
+          setPhase("error");
+        }
         return;
       }
       if (data.status === "needs_clarification") {
         setQuestions(data.clarification?.questions ?? []);
         setAnswers({});
         setNotes("");
+        // 保存本轮快照，供澄清回答的请求复用
+        setSnapshot(data.requirement ?? null);
         setPhase("clarification");
         return;
       }
       setReport(data.report ?? null);
       setCandidates(data.advisor?.candidates ?? []);
+      setCandidateSummary(data.advisor?.summary ?? null);
+      setCoverageAnalyses(data.existingCoverage ?? []);
       setPhase("completed");
     } catch {
-      setError("网络错误，请稍后重试");
-      setPhase("error");
+      const message = "网络错误，请稍后重试";
+      if (origin === "answer") {
+        setSubmitError(message);
+      } else {
+        setError(message);
+        setPhase("error");
+      }
+    } finally {
+      inFlight.current = false;
+      setSubmitting(false);
     }
   }
 
   function handleStart() {
     const text = input.trim();
-    if (!text) return;
+    if (!text) {
+      setEmptyInput(true);
+      return;
+    }
+    setEmptyInput(false);
     setLastInput(text);
     void analyze(text);
   }
@@ -243,12 +574,12 @@ export default function AdvisorApp() {
     for (const q of questions) {
       const v = answers[q.field];
       const label = FIELD_LABEL[q.field] ?? q.field;
+      // 与进度展示共用 isAnswerSent：不会被提交的值（跳过项 / 未填内容的「其他」）一律不拼进来
       if (Array.isArray(v)) {
-        if (v.length === 0) continue;
+        if (!isAnswerSent(q, v)) continue;
         parts.push(`${label}：${v.join("、")}`);
       } else if (typeof v === "string" && v !== "") {
-        // single_other 的「不清楚」表示跳过、「其他」且未填文本也跳过，均不写入答案。
-        if (q.inputType === "single_other" && (v === "不清楚" || v === "其他")) continue;
+        if (!isAnswerSent(q, v)) continue;
         parts.push(`${label}：${v}`);
       }
     }
@@ -258,8 +589,32 @@ export default function AdvisorApp() {
 
   function handleAnswer() {
     const text = buildAnswerText();
-    if (!text) return;
-    void analyze(lastInput, text);
+    if (!text) {
+      // 不静默失败：区分「一条都没填」与「全都选了跳过项」，并聚焦第一题
+      const { skipped } = countAnswerProgress(questions, answers);
+      setBlankError(
+        skipped > 0
+          ? {
+              kind: "skipped",
+              message: `你选的 ${skipped} 项都是「不清楚」这类跳过项，这样提交不会补充任何信息。请至少回答其中一项，或在补充说明里说明你的情况。`,
+            }
+          : {
+              kind: "empty",
+              message: "还没有填写任何信息。可以先回答其中一两项，或在补充说明里写点什么。",
+            },
+      );
+      window.requestAnimationFrame(() => {
+        const el =
+          document.querySelector<HTMLElement>(
+            '[data-question="1"] input, [data-question="1"] textarea, [data-question="1"] select',
+          ) ?? document.querySelector<HTMLElement>('[data-question="1"]');
+        el?.focus();
+        el?.scrollIntoView({ block: "center", behavior: "smooth" });
+      });
+      return;
+    }
+    setBlankError(null);
+    void analyze(lastInput, text, snapshot, "answer");
   }
 
   function reset() {
@@ -271,95 +626,103 @@ export default function AdvisorApp() {
     setNotes("");
     setReport(null);
     setCandidates([]);
+    setCandidateSummary(null);
+    setCoverageAnalyses([]);
     setError(null);
+    setSubmitting(false);
+    setSubmitError(null);
+    setBlankError(null);
+    setEmptyInput(false);
+    // 快照只服务于一次澄清流程：重新开始时清空，避免下一轮分析误用上一轮的事实
+    setSnapshot(null);
   }
 
   return (
     <div className="flex min-h-screen flex-col bg-zinc-50 text-zinc-900">
       <header className="border-b border-zinc-200 bg-white">
-        <div className="mx-auto w-full max-w-3xl px-6 py-5">
-          <h1 className="text-xl font-semibold">AI 保险顾问</h1>
-          <p className="text-sm text-zinc-500">帮你梳理已有保障与保障缺口，分析结果仅供参考，不构成购买建议</p>
+        <div className={`${SHELL} flex items-center justify-between gap-3 py-3.5`}>
+          <div className="flex items-center gap-2.5">
+            <span
+              aria-hidden
+              className="grid h-7 w-7 place-items-center rounded-md bg-teal-800 text-[11px] font-semibold text-white"
+            >
+              保
+            </span>
+            <div className="leading-tight">
+              <div className="text-sm font-semibold tracking-tight text-zinc-900">AI 保险顾问</div>
+              <div className="text-[11px] text-zinc-500">需求梳理与保障分析</div>
+            </div>
+          </div>
+          <span className="shrink-0 rounded-full bg-zinc-100 px-2.5 py-1 text-[11px] text-zinc-500">
+            仅供参考
+          </span>
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-3xl flex-1 px-6 py-8">
+      <main className={`${SHELL} flex-1 py-6 sm:py-10`}>
         {phase === "idle" && (
-          <section className="rounded-xl border border-zinc-200 bg-white p-6">
-            <label className="text-sm font-medium" htmlFor="input">
-              描述你的保障情况
-            </label>
-            <textarea
-              id="input"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              placeholder="例如：我有社保，还有一份30万重疾险，想补充医疗和意外保障。"
-              rows={4}
-              className="mt-2 w-full rounded-lg border border-zinc-200 p-3 text-sm focus:border-zinc-400 focus:outline-none"
-            />
-            <button
-              onClick={handleStart}
-              className="mt-3 rounded-lg bg-zinc-900 px-4 py-2 text-sm font-medium text-white hover:bg-zinc-700"
-            >
-              开始分析
-            </button>
-          </section>
+          <HomeView
+            input={input}
+            emptyInput={emptyInput}
+            busy={submitting}
+            onInputChange={(v) => {
+              setInput(v);
+              if (emptyInput && v.trim()) setEmptyInput(false);
+            }}
+            onExample={(text) => {
+              setInput(text);
+              setEmptyInput(false);
+            }}
+            onSubmit={handleStart}
+          />
         )}
 
-        {phase === "loading" && <div className="py-16 text-center text-zinc-500">正在分析，请稍候…</div>}
+        {phase === "loading" && <LoadingView elapsed={elapsed} />}
 
         {phase === "clarification" && (
-          <section className="space-y-5 rounded-xl border border-zinc-200 bg-white p-6">
-            <h2 className="text-lg font-semibold">为了更准确地分析，请补充以下信息</h2>
-            {questions.map((q) => (
-              <div key={q.field} className="space-y-1">
-                <div className="text-sm font-medium text-zinc-700">{q.question}</div>
-                <QuestionControl
-                  q={q}
-                  value={answers[q.field]}
-                  onChange={(v) => setAnswers((prev) => ({ ...prev, [q.field]: v }))}
-                />
-              </div>
-            ))}
-            <div className="space-y-1">
-              <div className="text-sm font-medium text-zinc-700">其他情况 / 补充说明（可选）</div>
-              <textarea
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-                placeholder="还有什么想补充的，可以写在这里…"
-                rows={3}
-                className="mt-2 w-full rounded-lg border border-zinc-200 p-3 text-sm focus:border-zinc-400 focus:outline-none"
-              />
-            </div>
-            <div className="flex gap-2">
-              <button
-                onClick={handleAnswer}
-                className="rounded-lg bg-zinc-900 px-4 py-2 text-sm font-medium text-white hover:bg-zinc-700"
-              >
-                提交回答
-              </button>
-              <button
-                onClick={reset}
-                className="rounded-lg border border-zinc-200 px-4 py-2 text-sm text-zinc-600 hover:bg-zinc-100"
-              >
-                重新开始
-              </button>
-            </div>
-          </section>
+          <ClarificationView
+            lastInput={lastInput}
+            questions={questions}
+            answers={answers}
+            notes={notes}
+            submitting={submitting}
+            blankError={blankError}
+            submitError={submitError}
+            onFieldChange={(field, v) => {
+              setAnswers((prev) => ({ ...prev, [field]: v }));
+              if (blankError) setBlankError(null);
+            }}
+            onNotesChange={setNotes}
+            onSubmit={handleAnswer}
+            onReset={reset}
+          />
         )}
 
-        {phase === "completed" && report && <ReportView report={report} candidates={candidates} onRestart={reset} />}
+        {phase === "completed" && report && (
+          <ReportView
+            report={report}
+            candidates={candidates}
+            candidateSummary={candidateSummary}
+            coverageAnalyses={coverageAnalyses}
+            onRestart={reset}
+          />
+        )}
 
         {phase === "error" && (
-          <section className="rounded-xl border border-red-200 bg-red-50 p-6">
-            <h2 className="text-lg font-semibold text-red-700">出错了</h2>
-            <p className="mt-2 text-sm text-red-600">{error}</p>
-            <button
-              onClick={reset}
-              className="mt-4 rounded-lg border border-red-200 px-4 py-2 text-sm text-red-700 hover:bg-red-100"
-            >
-              重新开始
-            </button>
+          <section className="mx-auto max-w-lg rounded-xl border border-red-200 bg-white p-6">
+            <h1 className="text-lg font-semibold text-zinc-900">分析没有完成</h1>
+            <p className="mt-2 text-sm leading-6 text-zinc-600">{error}</p>
+            <p className="mt-1 text-xs leading-5 text-zinc-500">
+              你刚才的描述还留着，可以直接重试。
+            </p>
+            <div className="mt-4 flex flex-wrap gap-2">
+              <button type="button" onClick={() => void analyze(lastInput)} className={BTN_PRIMARY}>
+                重试
+              </button>
+              <button type="button" onClick={reset} className={BTN_GHOST}>
+                返回首页
+              </button>
+            </div>
           </section>
         )}
       </main>
@@ -367,52 +730,562 @@ export default function AdvisorApp() {
   );
 }
 
-function Stat({ label, value }: { label: string; value: string }) {
+/** 分析中的等待界面：真实模型耗时可能较长，需要明确的「仍在运行」反馈 */
+function LoadingView({ elapsed }: { elapsed: number }) {
   return (
-    <div className="rounded-xl border border-zinc-200 bg-white p-3 text-center">
-      <div className="text-2xl font-semibold">{value}</div>
-      <div className="mt-0.5 text-xs text-zinc-500">{label}</div>
+    <section className="mx-auto max-w-md py-12 text-center" role="status" aria-live="polite">
+      <span
+        aria-hidden
+        className="mx-auto block h-9 w-9 animate-spin rounded-full border-[3px] border-zinc-200 border-t-teal-700"
+      />
+      <h1 className="mt-5 text-lg font-semibold text-zinc-900">正在分析你的描述</h1>
+      <p className="mt-2 text-sm leading-6 text-zinc-600">
+        识别需求 → 检查信息是否充分 → 生成保障分析
+      </p>
+      <p className="mt-4 text-xs tabular-nums text-zinc-400">已等待 {elapsed} 秒 · 请勿重复提交</p>
+      {elapsed >= 30 && (
+        <p className="mx-auto mt-3 max-w-xs text-xs leading-5 text-zinc-500">
+          这一步需要调用模型，用时偏长是正常的，请不要刷新或关闭页面。
+        </p>
+      )}
+    </section>
+  );
+}
+
+/** 首页视图（导出仅为便于离线渲染验证，业务上只由 AdvisorApp 使用） */
+export function HomeView({
+  input,
+  emptyInput,
+  busy,
+  onInputChange,
+  onExample,
+  onSubmit,
+}: {
+  input: string;
+  emptyInput: boolean;
+  busy: boolean;
+  onInputChange: (v: string) => void;
+  onExample: (text: string) => void;
+  onSubmit: () => void;
+}) {
+  const steps = [
+    {
+      title: "描述个人及家庭保障需求",
+      desc: "用日常语言写下家庭结构、收入情况、已有保障和担心的事。",
+    },
+    {
+      title: "AI 识别信息并进行必要澄清",
+      desc: "先识别你的需求，再对说不清的地方追问几项关键信息。",
+    },
+    {
+      title: "生成保障分析报告",
+      desc: "得到已有保障、值得关注的保障方向，以及信息盲区。",
+    },
+  ];
+
+  const canDo = [
+    "把你的想法整理成结构化的保障需求",
+    "指出哪些信息还不充分、为什么需要补充",
+    "分析保障方向与已有保障的覆盖情况",
+  ];
+
+  const cannotDo = [
+    "替代专业保险顾问的当面评估",
+    "替你做决定，或推荐某一款具体产品",
+    "给出产品排名或「最佳产品」结论",
+  ];
+
+  return (
+    <div className="space-y-8">
+      <section>
+        <p className="text-xs font-medium tracking-wide text-teal-800">保险需求梳理</p>
+        <h1 className="mt-3 text-[26px] font-semibold leading-tight tracking-tight text-zinc-900 sm:text-4xl">
+          先把需求说清楚，再谈买什么
+        </h1>
+        <p className="mt-3 max-w-2xl text-[15px] leading-7 text-zinc-600">
+          从你本人的家庭结构、收入稳定性和已有保障出发，梳理真正需要关注的保障方向——而不是从一份产品清单出发。
+        </p>
+      </section>
+
+      <section aria-labelledby="steps-title">
+        <h2 id="steps-title" className="sr-only">
+          使用流程
+        </h2>
+        <ol className="grid gap-3 sm:grid-cols-3">
+          {steps.map((s, i) => (
+            <li
+              key={s.title}
+              className="rounded-xl border border-zinc-200 bg-white p-4 shadow-[0_1px_2px_rgba(16,24,40,0.04)]"
+            >
+              <div className="flex gap-3 sm:block">
+                <span
+                  aria-hidden
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-teal-50 text-[11px] font-semibold text-teal-800"
+                >
+                  {i + 1}
+                </span>
+                <div className="min-w-0 sm:mt-2.5">
+                  <h3 className="text-sm font-medium leading-6 text-zinc-900">{s.title}</h3>
+                  <p className="mt-1 text-xs leading-5 text-zinc-500">{s.desc}</p>
+                </div>
+              </div>
+            </li>
+          ))}
+        </ol>
+      </section>
+
+      <section className={`${CARD} sm:p-7`}>
+        <label htmlFor="input" className="block text-base font-semibold text-zinc-900">
+          你目前的保障情况
+        </label>
+        <p className="mt-1 text-xs leading-5 text-zinc-500">
+          一两句话即可，写清家庭成员、收入来源、已有保险或社保会更有帮助。
+        </p>
+        <textarea
+          id="input"
+          value={input}
+          onChange={(e) => onInputChange(e.target.value)}
+          placeholder="例如：我 32 岁，有社保，几年前买过一份 30 万的重疾险，家里有房贷，想看看保障还有哪些缺口。"
+          rows={5}
+          aria-invalid={emptyInput || undefined}
+          aria-describedby={emptyInput ? "input-error" : undefined}
+          className={`${FIELD} mt-3 resize-y`}
+        />
+        {emptyInput && (
+          <p id="input-error" role="alert" className="mt-2 text-xs leading-5 text-amber-700">
+            请先描述一下你的情况，再开始分析。
+          </p>
+        )}
+
+        <div className="mt-4">
+          <p className="text-xs text-zinc-500">没有头绪？可以从这些情况开始：</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {HOME_EXAMPLES.map((ex) => (
+              <button
+                key={ex.short}
+                type="button"
+                onClick={() => onExample(ex.text)}
+                aria-label={`填入示例：${ex.short}`}
+                className="rounded-full border border-zinc-300 bg-white px-3 py-1.5 text-xs text-zinc-600 transition-colors hover:border-teal-400 hover:text-teal-800"
+              >
+                {ex.short}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="mt-5 flex flex-col gap-3 border-t border-zinc-100 pt-4 sm:flex-row sm:items-center sm:justify-between">
+          <button
+            type="button"
+            onClick={onSubmit}
+            disabled={busy}
+            className={`${BTN_PRIMARY} w-full sm:w-auto`}
+          >
+            {busy ? "正在分析…" : "开始分析"}
+          </button>
+          <p className="text-center text-xs leading-5 text-zinc-500 sm:text-right">
+            分析需要一点时间，提交后请稍候，不要重复点击。
+          </p>
+        </div>
+      </section>
+
+      <section aria-labelledby="scope-title" className="rounded-xl border border-zinc-200 bg-white/70 p-5 sm:p-6">
+        <h2 id="scope-title" className="text-sm font-semibold text-zinc-900">
+          这个工具会做什么、不会做什么
+        </h2>
+        <div className="mt-3 grid gap-4 sm:grid-cols-2 sm:gap-6">
+          <div>
+            <p className="text-xs font-medium text-teal-800">会做</p>
+            <ul className="mt-1.5 space-y-1.5 text-sm leading-6 text-zinc-600">
+              {canDo.map((t) => (
+                <li key={t} className="flex gap-2">
+                  <span aria-hidden className="mt-2.5 h-1 w-1 shrink-0 rounded-full bg-teal-700" />
+                  <span className="min-w-0">{t}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div>
+            <p className="text-xs font-medium text-zinc-500">不会做</p>
+            <ul className="mt-1.5 space-y-1.5 text-sm leading-6 text-zinc-600">
+              {cannotDo.map((t) => (
+                <li key={t} className="flex gap-2">
+                  <span aria-hidden className="mt-2.5 h-1 w-1 shrink-0 rounded-full bg-zinc-400" />
+                  <span className="min-w-0">{t}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      </section>
     </div>
   );
 }
 
-function ReportView({
+/**
+ * 需求澄清视图（导出仅为便于离线渲染验证）。
+ * 问题顺序完全按后端返回顺序渲染，主题标签只作阅读辅助，不做重排。
+ */
+export function ClarificationView({
+  lastInput,
+  questions,
+  answers,
+  notes,
+  submitting,
+  blankError,
+  submitError,
+  onFieldChange,
+  onNotesChange,
+  onSubmit,
+  onReset,
+}: {
+  lastInput: string;
+  questions: ClarificationQuestion[];
+  answers: Record<string, string | string[]>;
+  notes: string;
+  submitting: boolean;
+  blankError: { kind: "empty" | "skipped"; message: string } | null;
+  submitError: string | null;
+  onFieldChange: (field: string, v: string | string[]) => void;
+  onNotesChange: (v: string) => void;
+  onSubmit: () => void;
+  onReset: () => void;
+}) {
+  const total = questions.length;
+  // 口径与 buildAnswerText 一致：只有会真正提交的题才算「已回答」，选了跳过项的单列为「已跳过」
+  const { answered, skipped } = countAnswerProgress(questions, answers);
+  const pct = total === 0 ? 0 : Math.round((answered / total) * 100);
+
+  return (
+    <div className="space-y-4">
+      <button
+        type="button"
+        onClick={onReset}
+        className="text-sm text-zinc-500 transition-colors hover:text-teal-800"
+      >
+        ← 重新开始
+      </button>
+
+      <section className={CARD}>
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h1 className="text-xl font-semibold tracking-tight text-zinc-900">需求补充</h1>
+          <span className="text-xs text-zinc-500">共 {total} 项</span>
+        </div>
+        <p className="mt-2 text-sm leading-6 text-zinc-600">
+          根据你刚才的描述，还有几处信息需要确认。回答得越具体，分析越贴近你的实际情况；确实不确定的可以留空。
+        </p>
+
+        <figure className="mt-4 rounded-lg border-l-2 border-teal-700/60 bg-zinc-50 px-3.5 py-3">
+          <figcaption className="text-[11px] text-zinc-500">你的描述</figcaption>
+          <blockquote className="mt-1 max-h-28 overflow-y-auto whitespace-pre-wrap break-words text-sm leading-6 text-zinc-700">
+            {lastInput || "（暂无描述）"}
+          </blockquote>
+        </figure>
+
+        <div className="mt-5">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+            <p className="text-xs leading-5 text-zinc-500" aria-live="polite">
+              已回答 <span className="font-medium tabular-nums text-zinc-900">{answered}</span> / 共{" "}
+              <span className="tabular-nums">{total}</span> 项
+            </p>
+            <p className="text-[11px] text-zinc-400">
+              {skipped > 0 ? `已跳过 ${skipped} 项（不计入已回答）` : "留空的题目会被跳过"}
+            </p>
+          </div>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100">
+            <div
+              className="h-full rounded-full bg-teal-700 transition-[width] duration-300"
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+        </div>
+      </section>
+
+      <section
+        aria-labelledby="questions-title"
+        className="overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04)]"
+      >
+        <h2 id="questions-title" className="sr-only">
+          需要补充的信息
+        </h2>
+        <ul className="divide-y divide-zinc-100">
+          {questions.map((q) => {
+            const controlId = `q-${q.field}`;
+            const labelId = `${controlId}-label`;
+            const invalid =
+              blankError?.kind === "empty" && q.inputType === "text" && !isFilled(q, answers[q.field]);
+            // 只有纯文本题用 label 关联；选项组用 role=group + aria-labelledby
+            const labelAsControl = q.inputType === "text";
+            return (
+              <li
+                key={q.field}
+                data-question="1"
+                className="grid gap-2 p-4 sm:grid-cols-[6.5rem_minmax(0,1fr)] sm:gap-4 sm:p-5"
+              >
+                <div className="flex flex-wrap items-center gap-1.5 sm:block sm:pt-0.5">
+                  <span className="rounded-md bg-zinc-100 px-2 py-0.5 text-[11px] text-zinc-500">
+                    {themeOf(q.field)}
+                  </span>
+                  {q.kind === "confirm" && (
+                    <span className="rounded-md bg-sky-50 px-1.5 py-0.5 text-[11px] text-sky-700">
+                      请确认
+                    </span>
+                  )}
+                  {q.kind === "ambiguous" && (
+                    <span className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[11px] text-amber-700">
+                      需要明确
+                    </span>
+                  )}
+                </div>
+
+                <div className="min-w-0">
+                  {labelAsControl ? (
+                    <label
+                      htmlFor={controlId}
+                      className="block text-sm font-medium leading-6 text-zinc-800"
+                    >
+                      {q.question}
+                    </label>
+                  ) : (
+                    <div id={labelId} className="text-sm font-medium leading-6 text-zinc-800">
+                      {q.question}
+                    </div>
+                  )}
+                  <QuestionControl
+                    q={q}
+                    value={answers[q.field]}
+                    onChange={(v) => onFieldChange(q.field, v)}
+                    id={controlId}
+                    labelId={labelId}
+                    invalid={invalid}
+                  />
+                  {invalid && (
+                    <p id={`${controlId}-error`} className="mt-1.5 text-xs leading-5 text-amber-700">
+                      这一项还没有填写；如果暂时不确定，可以留空。
+                    </p>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+
+        <div className="border-t border-zinc-100 p-4 sm:p-5">
+          <label htmlFor="notes" className="block text-sm font-medium leading-6 text-zinc-800">
+            其他情况 / 补充说明
+            <span className="ml-1.5 text-xs font-normal text-zinc-400">可选</span>
+          </label>
+          <textarea
+            id="notes"
+            value={notes}
+            onChange={(e) => onNotesChange(e.target.value)}
+            placeholder="例如：家族病史、近期体检异常、对未来收入的担心…"
+            rows={3}
+            className={`${FIELD} mt-2 resize-y`}
+          />
+        </div>
+      </section>
+
+      {/* 移动端固定在底部，滚动到哪里都能提交；桌面端回到普通卡片 */}
+      <div className="sticky bottom-0 z-10 -mx-4 border-t border-zinc-200 bg-zinc-50/95 px-4 py-3 backdrop-blur sm:static sm:mx-0 sm:rounded-xl sm:border sm:bg-white sm:px-5 sm:py-4 sm:shadow-[0_1px_2px_rgba(16,24,40,0.04)]">
+        {blankError && (
+          <p
+            role="alert"
+            className="mb-2 rounded-lg bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-800"
+          >
+            {blankError.message}
+          </p>
+        )}
+        {submitError && (
+          <p role="alert" className="mb-2 rounded-lg bg-red-50 px-3 py-2 text-xs leading-5 text-red-700">
+            提交失败：{submitError} 已填写的内容还在，可以直接重试。
+          </p>
+        )}
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={onSubmit}
+            disabled={submitting}
+            aria-busy={submitting}
+            className={`${BTN_PRIMARY} w-full sm:w-auto`}
+          >
+            {submitting && (
+              <span
+                aria-hidden
+                className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white"
+              />
+            )}
+            {submitting ? "正在分析…" : "提交回答"}
+          </button>
+          <p className="hidden text-xs leading-5 text-zinc-500 sm:block">
+            {submitting ? "正在分析，请不要重复提交。" : "提交后会生成保障分析报告。"}
+          </p>
+        </div>
+        <p className="mt-2 text-center text-[11px] leading-5 text-zinc-400 sm:hidden">
+          {submitting ? "正在分析，请不要重复提交。" : "提交后会生成保障分析报告。"}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function Stat({ label, value, dot }: { label: string; value: string; dot?: string }) {
+  return (
+    <div className="rounded-xl border border-zinc-200 bg-white p-4 shadow-[0_1px_2px_rgba(16,24,40,0.04)]">
+      <div className="text-2xl font-semibold tabular-nums text-zinc-900">{value}</div>
+      <div className="mt-1 flex items-center gap-1.5 text-xs text-zinc-500">
+        {dot && <span className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${dot}`} aria-hidden />}
+        <span>{label}</span>
+      </div>
+    </div>
+  );
+}
+
+/** 报告页视图（导出仅为便于离线渲染验证，业务上只由 AdvisorApp 使用） */
+export function ReportView({
   report,
   candidates,
+  candidateSummary,
+  coverageAnalyses,
   onRestart,
 }: {
   report: AdvisorReport;
   candidates: Candidate[];
+  candidateSummary: CandidateSummary | null;
+  coverageAnalyses: ExistingCoverageAnalysis[];
   onRestart: () => void;
 }) {
   const o = report.overview;
   return (
     <div className="space-y-6">
-      <button onClick={onRestart} className="text-sm text-zinc-500 hover:text-zinc-700">
+      <button
+        onClick={onRestart}
+        className="text-sm text-zinc-500 transition-colors hover:text-teal-800"
+      >
         ← 重新开始
       </button>
 
-      <section className="rounded-xl border border-zinc-200 bg-white p-6">
-        <h2 className="text-lg font-semibold">保障分析总结</h2>
-        <p className="mt-2 text-zinc-700">{report.summary}</p>
+      <section className={CARD}>
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-lg font-semibold text-zinc-900">
+            {report.isCoverageAudit ? "保障覆盖审计结果" : "保障分析总结"}
+          </h2>
+          {report.isCoverageAudit && (
+            <Badge tone="bg-teal-50 text-teal-800 ring-teal-200">覆盖审计</Badge>
+          )}
+        </div>
+        {report.isCoverageAudit && (
+          <p className="mt-2 rounded-lg bg-teal-50/60 px-3 py-2 text-sm leading-6 text-teal-900">
+            本次重点核对保障覆盖情况，不判断保额是否充足。
+          </p>
+        )}
+        <p className="mt-2 leading-7 text-zinc-700">{report.summary}</p>
       </section>
 
-      <section className="grid grid-cols-2 gap-3">
+      <section className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <Stat label="已有保障" value={String(report.existingCoverage.length)} />
-        <Stat label="值得关注方向" value={String(o.gapCount)} />
+        <Stat label="已确认缺口" value={String(o.confirmedGapCount)} dot="bg-amber-400" />
+        <Stat label="值得进一步了解" value={String(o.potentialGapCount)} dot="bg-sky-400" />
+        {/* 口径：status = uncertain 的缺口数量；与下方「待确认信息」（report.unknowns）不是同一个数 */}
+        <Stat label="不确定缺口" value={String(o.uncertainGapCount)} dot="bg-zinc-400" />
       </section>
 
-      <section className="rounded-xl border border-zinc-200 bg-white p-6">
-        <h2 className="text-lg font-semibold">已有保障</h2>
+      <section className={CARD}>
+        <h2 className="text-lg font-semibold text-zinc-900">已有保障</h2>
         {report.existingCoverage.length === 0 ? (
-          <p className="mt-2 text-zinc-500">未识别到明确的已有保障</p>
+          <p className="mt-2 text-sm leading-6 text-zinc-500">未识别到明确的已有保障</p>
         ) : (
           <ul className="mt-3 space-y-3">
-            {report.existingCoverage.map((c, i) => (
-              <li key={i}>
-                <div className="font-medium">{c.insuranceType ?? "其他已有保障"}</div>
-                {c.insuranceType && (
-                  <p className="mt-0.5 text-sm text-zinc-600">{INSURANCE_TYPE_PURPOSE[c.insuranceType]}</p>
+            {report.existingCoverage.map((c, i) => {
+              // 只在「险种 + note」唯一命中时才补展示承保公司 / 产品名 / 保额
+              const analysis = findCoverageAnalysis(c, coverageAnalyses);
+              const company = analysis?.productIdentity.company?.trim() || null;
+              const productName = analysis?.productIdentity.productName?.trim() || null;
+              const amount = coverageAmountOf(analysis?.coverageDetails ?? null);
+              const needs = c.matchedNeeds.map((n) => GAP_NEED_LABEL[n] ?? n);
+              const hasMeta = Boolean(company || productName || amount);
+
+              return (
+                <li key={`${c.insuranceType ?? "other"}-${c.note || i}`} className={ENTRY}>
+                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                    <span className="font-medium text-zinc-900">{c.insuranceType ?? "其他已有保障"}</span>
+                    {c.note && <span className="text-sm text-zinc-600">· {c.note}</span>}
+                  </div>
+
+                  {hasMeta ? (
+                    <dl className="mt-2 flex flex-wrap gap-x-6 gap-y-1 text-sm">
+                      {company && (
+                        <div className="flex gap-2">
+                          <dt className="shrink-0 text-zinc-500">承保公司</dt>
+                          <dd className="text-zinc-700">{company}</dd>
+                        </div>
+                      )}
+                      {productName && (
+                        <div className="flex gap-2">
+                          <dt className="shrink-0 text-zinc-500">产品名称</dt>
+                          <dd className="text-zinc-700">{productName}</dd>
+                        </div>
+                      )}
+                      {amount && (
+                        <div className="flex gap-2">
+                          <dt className="shrink-0 text-zinc-500">保额</dt>
+                          <dd className="tabular-nums text-zinc-700">{amount}</dd>
+                        </div>
+                      )}
+                    </dl>
+                  ) : (
+                    c.insuranceType &&
+                    !c.note && (
+                      <p className="mt-1 text-sm leading-6 text-zinc-600">
+                        {INSURANCE_TYPE_PURPOSE[c.insuranceType]}
+                      </p>
+                    )
+                  )}
+
+                  {needs.length > 0 && (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs text-zinc-500">已覆盖方向</span>
+                      {needs.map((n) => (
+                        <span
+                          key={n}
+                          className="rounded-full bg-white px-2 py-0.5 text-xs text-teal-800 ring-1 ring-inset ring-teal-200"
+                        >
+                          {n}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
+      <section className={CARD}>
+        <h2 className="text-lg font-semibold text-zinc-900">值得关注的保障方向</h2>
+        <p className="mt-1 text-xs text-zinc-500">
+          状态表示信息确认程度，不代表缺口严重程度。
+        </p>
+        {report.gaps.length === 0 ? (
+          <p className="mt-2 text-sm leading-6 text-zinc-500">暂未发现值得关注的保障方向</p>
+        ) : (
+          <ul className="mt-3 space-y-3">
+            {report.gaps.map((g) => (
+              <li key={g.type} className={ENTRY}>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium text-zinc-900">{g.label}</span>
+                  <Badge tone={GAP_STATUS_BADGE[g.status] ?? GAP_STATUS_BADGE.uncertain}>
+                    {GAP_STATUS_LABEL[g.status] ?? g.status}
+                  </Badge>
+                </div>
+                <p className="mt-1.5 text-sm leading-6 text-zinc-600">
+                  {g.reason?.trim() ? g.reason.trim() : gapFallbackReason(g)}
+                </p>
+                {g.relatedInsuranceTypes.length > 0 && (
+                  <p className="mt-1 text-xs text-zinc-500">
+                    相关险种：{g.relatedInsuranceTypes.join("、")}
+                  </p>
                 )}
               </li>
             ))}
@@ -420,27 +1293,98 @@ function ReportView({
         )}
       </section>
 
-      <section className="rounded-xl border border-zinc-200 bg-white p-6">
-        <h2 className="text-lg font-semibold">值得关注的保障方向</h2>
-        {report.gaps.length === 0 ? (
-          <p className="mt-2 text-zinc-500">暂未发现值得关注的保障方向</p>
-        ) : (
-          <ul className="mt-3 space-y-3">
-            {report.gaps.map((g) => (
-              <li key={g.type}>
-                <div className="font-medium">{g.label}</div>
-                <p className="mt-1 text-sm text-zinc-600">{gapUserReason(g)}</p>
-              </li>
+      {report.familyCoverageNotes.length > 0 && (
+        <section className={CARD}>
+          <h2 className="text-lg font-semibold text-zinc-900">家庭成员的保障情况</h2>
+          <p className="mt-1 text-xs text-zinc-500">
+            以下信息来自你的描述，仅作记录，未计入你本人的保障缺口判断。
+          </p>
+          <ul className="mt-2 space-y-1 text-sm leading-6 text-zinc-700">
+            {report.familyCoverageNotes.map((n, i) => (
+              <li key={i}>• {n}</li>
             ))}
           </ul>
-        )}
-      </section>
+        </section>
+      )}
 
-      <section className="rounded-xl border border-zinc-200 bg-white p-6">
-        <h2 className="text-lg font-semibold">可以进一步了解</h2>
-        {candidates.length === 0 ? (
-          <p className="mt-2 text-zinc-500">暂无可展示的候选产品</p>
-        ) : (
+      {report.unknowns.length > 0 && (
+        <section className={CARD}>
+          {/* 口径：report.unknowns（M1 不确定性 + M3 missingInformation + M3.5/M4 unknownAreas 去重），
+              与统计卡「不确定缺口」（uncertainGapCount）不是同一个指标 */}
+          <h2 className="text-lg font-semibold text-zinc-900">待确认信息</h2>
+          <p className="mt-1 text-sm leading-6 text-zinc-600">
+            仍有 <span className="tabular-nums font-medium text-zinc-900">{report.unknowns.length}</span>{" "}
+            项信息待确认。这些不会改变已有结论，但会让判断更保守。
+          </p>
+          <details className="mt-3 rounded-lg border border-zinc-200 bg-zinc-50/60 px-4 py-3">
+            <summary className="cursor-pointer text-sm font-medium text-teal-800 hover:underline">
+              展开查看 {report.unknowns.length} 项待确认信息
+            </summary>
+            <ul className="mt-3 list-disc space-y-1.5 pl-5 text-sm leading-6 text-zinc-700">
+              {report.unknowns.map((u, i) => (
+                <li key={i}>{u}</li>
+              ))}
+            </ul>
+          </details>
+        </section>
+      )}
+
+      <section className={CARD}>
+        <h2 className="text-lg font-semibold text-zinc-900">可以进一步了解</h2>
+        {/*
+          三个统计数字属于三个不同集合，不能拼成「总数 = 展示 + 未展示」的分区句式：
+          - totalMatchedProducts：通过 M4 前置筛选的产品数（含语义判定 not_matched / uncertain 的条目）；
+          - displayedCandidateCount：实际展示的分析结果数（受展示上限截断）；
+          - filteredOutProductCount：产品库中未通过前置筛选的产品数，与上面两个集合互补而非包含。
+          因此逐句陈述各自含义，避免用户推导出错误的集合关系。
+        */}
+        {candidateSummary && (
+          <div className="mt-1 space-y-1 text-sm leading-6 text-zinc-600">
+            {candidateSummary.displayedCandidateCount > 0 ? (
+              <>
+                <p>
+                  本次展示了{" "}
+                  <span className="tabular-nums">{candidateSummary.displayedCandidateCount}</span>{" "}
+                  个产品的分析结果。
+                </p>
+                {candidateSummary.totalMatchedProducts > candidateSummary.displayedCandidateCount && (
+                  <p>
+                    另有{" "}
+                    <span className="tabular-nums">
+                      {candidateSummary.totalMatchedProducts - candidateSummary.displayedCandidateCount}
+                    </span>{" "}
+                    个通过前置筛选的产品未展示。
+                  </p>
+                )}
+                {candidateSummary.filteredOutProductCount > 0 && (
+                  <p>
+                    产品库中还有{" "}
+                    <span className="tabular-nums">{candidateSummary.filteredOutProductCount}</span>{" "}
+                    个产品未通过本次前置筛选。
+                  </p>
+                )}
+              </>
+            ) : (
+              <>
+                <p>本次没有可展示的产品分析结果。</p>
+                {candidateSummary.filteredOutProductCount > 0 && (
+                  <p>
+                    当前产品库中的{" "}
+                    <span className="tabular-nums">{candidateSummary.filteredOutProductCount}</span>{" "}
+                    个产品均未通过本次前置筛选，因此暂时没有可供进一步了解的候选产品。
+                  </p>
+                )}
+                <p className="text-xs leading-5 text-zinc-500">
+                  这不代表市场上不存在符合需求的产品，也不代表你的保障需求无法满足。
+                </p>
+              </>
+            )}
+          </div>
+        )}
+        {!candidateSummary && candidates.length === 0 && (
+          <p className="mt-2 text-sm leading-6 text-zinc-500">本次没有可展示的产品分析结果。</p>
+        )}
+        {candidates.length > 0 && (
           <ul className="mt-3 space-y-3">
             {candidates.map((c) => {
               const facts = c.relevantProductFacts;
@@ -448,18 +1392,58 @@ function ReportView({
               const highlights = facts.coverage.slice(0, 3);
               const features = facts.differentiators.slice(0, 3);
               const risks = facts.riskNotes.slice(0, 2);
+              const matchedLabels = c.matchedNeeds.map((n) => GAP_NEED_LABEL[n] ?? n);
+              const unmatchedLabels = c.unmatchedNeeds.map((n) => GAP_NEED_LABEL[n] ?? n);
               return (
-                <li key={c.productId} className="rounded-lg bg-zinc-50 p-4">
-                  <div className="font-medium">{c.productName}</div>
-                  <div className="mt-0.5 text-sm text-zinc-500">
-                    {facts.insurer} · {c.insuranceType}
+                <li key={c.productId} className={ENTRY}>
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <div className="font-medium text-zinc-900">{c.productName}</div>
+                      <div className="mt-0.5 text-sm text-zinc-500">
+                        {facts.insurer} · {c.insuranceType}
+                      </div>
+                    </div>
+                    <Badge tone={MATCH_STATUS_BADGE[c.matchStatus] ?? MATCH_STATUS_BADGE.uncertain}>
+                      {MATCH_STATUS_LABEL[c.matchStatus] ?? c.matchStatus}
+                    </Badge>
                   </div>
-                  <p className="mt-1 text-sm text-zinc-600">{INSURANCE_TYPE_PURPOSE[c.insuranceType]}</p>
+
+                  <div className="mt-3 space-y-1.5 text-sm">
+                    {matchedLabels.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs text-zinc-500">已覆盖方向</span>
+                        {matchedLabels.map((n) => (
+                          <span
+                            key={n}
+                            className="rounded-full bg-white px-2 py-0.5 text-xs text-teal-800 ring-1 ring-inset ring-teal-200"
+                          >
+                            {n}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {unmatchedLabels.length > 0 && (
+                      <>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs text-zinc-500">未覆盖方向</span>
+                          {unmatchedLabels.map((n) => (
+                            <span
+                              key={n}
+                              className="rounded-full bg-white px-2 py-0.5 text-xs text-zinc-600 ring-1 ring-inset ring-zinc-300"
+                            >
+                              {n}
+                            </span>
+                          ))}
+                        </div>
+                        <p className="text-xs text-zinc-500">该产品未包含上述方向的保障责任。</p>
+                      </>
+                    )}
+                  </div>
 
                   {highlights.length > 0 && (
                     <div className="mt-3">
                       <div className="text-xs font-medium text-zinc-500">核心保障</div>
-                      <ul className="mt-1 space-y-0.5 text-sm text-zinc-700">
+                      <ul className="mt-1 space-y-0.5 text-sm leading-6 text-zinc-700">
                         {highlights.map((h, i) => (
                           <li key={i}>• {h}</li>
                         ))}
@@ -470,7 +1454,7 @@ function ReportView({
                   {features.length > 0 && (
                     <div className="mt-3">
                       <div className="text-xs font-medium text-zinc-500">产品特点</div>
-                      <ul className="mt-1 space-y-0.5 text-sm text-zinc-700">
+                      <ul className="mt-1 space-y-0.5 text-sm leading-6 text-zinc-700">
                         {features.map((f, i) => (
                           <li key={i}>• {f}</li>
                         ))}
@@ -481,7 +1465,7 @@ function ReportView({
                   {risks.length > 0 && (
                     <div className="mt-3">
                       <div className="text-xs font-medium text-zinc-500">风险提示</div>
-                      <ul className="mt-1 space-y-0.5 text-sm text-zinc-700">
+                      <ul className="mt-1 space-y-0.5 text-sm leading-6 text-zinc-700">
                         {risks.map((r, i) => (
                           <li key={i}>• {r}</li>
                         ))}
@@ -489,12 +1473,25 @@ function ReportView({
                     </div>
                   )}
 
+                  {c.unknownAreas.length > 0 && (
+                    <details className="mt-3">
+                      <summary className="cursor-pointer text-xs font-medium text-teal-800 hover:underline">
+                        该产品待确认信息（{c.unknownAreas.length} 项）
+                      </summary>
+                      <ul className="mt-2 list-disc space-y-1 pl-5 text-xs leading-5 text-zinc-600">
+                        {c.unknownAreas.map((u, i) => (
+                          <li key={i}>{u}</li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
+
                   {detailUrl && (
                     <a
                       href={detailUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="mt-3 inline-block rounded-lg border border-zinc-200 px-3 py-1.5 text-sm text-zinc-700 hover:bg-zinc-100"
+                      className="mt-3 inline-block rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-sm text-zinc-700 transition-colors hover:border-teal-300 hover:text-teal-800"
                     >
                       查看产品详情 →
                     </a>
@@ -504,13 +1501,15 @@ function ReportView({
             })}
           </ul>
         )}
-        <p className="mt-2 text-xs text-zinc-400">产品信息仅供参考，不构成购买建议。</p>
+        <p className="mt-2 text-xs text-zinc-500">
+          产品信息仅供参考，不构成购买建议；展示顺序不代表排名或推荐。
+        </p>
       </section>
 
       {report.nextSteps.length > 0 && (
-        <section className="rounded-xl border border-zinc-200 bg-white p-6">
-          <h2 className="text-lg font-semibold">下一步</h2>
-          <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm text-zinc-600">
+        <section className={CARD}>
+          <h2 className="text-lg font-semibold text-zinc-900">下一步</h2>
+          <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm leading-6 text-zinc-600">
             {report.nextSteps.map((s, i) => (
               <li key={i}>{s}</li>
             ))}
@@ -518,7 +1517,9 @@ function ReportView({
         </section>
       )}
 
-      <p className="text-xs text-zinc-400">以上分析基于你提供的信息，仅供参考，不构成购买建议。</p>
+      <p className="pb-2 text-xs leading-5 text-zinc-500">
+        以上分析基于你提供的信息，仅供参考，不构成购买建议。
+      </p>
     </div>
   );
 }

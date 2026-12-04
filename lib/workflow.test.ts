@@ -1,5 +1,6 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { runWorkflow } from '@/lib/workflow';
+import { analyzeGaps } from '@/lib/gap';
 import { mergeAnswer } from '@/lib/clarification';
 import { demoProducts } from '@/data/demo-products';
 import { MockCoverageResearchProvider } from '@/lib/coverage-research';
@@ -427,5 +428,318 @@ describe('Workflow E2E', () => {
     expect(matchedIds).not.toContain('demo-medical-a');
     // M5：重疾险候选透出
     expect(result.advisor!.candidates.map((c) => c.productId)).toContain('demo-critical-a');
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════
+// P3 修复回归（E2E）：下一步建议必须与页面实际候选一致
+// ═══════════════════════════════════════════════════════════════
+
+describe('Workflow E2E —— nextSteps 与候选产品一致（P3 回归）', () => {
+  it('已有商业医疗满足该方向需求 → 0 候选时不提示「查看产品」', async () => {
+    const req: StructuredRequirement = {
+      intent: null,
+      profile: {
+        ...completeProfile(),
+        existingCoverage: ef<ExistingCoverage[]>([
+          {
+            insuranceType: '医疗险',
+            coverageNature: 'commercial',
+            coverageAmount: '30万',
+            company: '某保险公司',
+            note: '公司补充医疗',
+          },
+        ]),
+      },
+      purchaseGoal: ef('医疗费用保障' as const, { evidence: '担心生病住院' }),
+      decisionConstraints: {},
+      userPreferences: {},
+      extractedSignals: [],
+      uncertainties: [],
+      providedEvidence: [],
+      missingCritical: [],
+    };
+
+    // 已完成调研：明确覆盖医疗领域 → M4 判定该需求已被已有保障满足，医疗产品全部被硬过滤
+    const medicalResearch = new MockCoverageResearchProvider({
+      status: 'completed',
+      coverageDetails: { insuranceType: '医疗险', coverageScope: '住院医疗' },
+      sources: [],
+    });
+
+    const result = await runWorkflow('我担心生病住院', undefined, {
+      extractRequirement: async () => req,
+      applyAnswer: async (r) => r,
+      coverageResearchProvider: medicalResearch,
+      semanticMatchingProvider: matchedSemantic,
+      products: demoProducts,
+    });
+
+    expect(result.status).toBe('completed');
+    expect(result.advisor!.candidates).toHaveLength(0);
+    // 关键：报告不再出现「查看医疗保障相关产品」
+    expect(result.report!.nextSteps.some((s) => /查看.*产品/.test(s))).toBe(false);
+    expect(result.report!.nextSteps.some((s) => s.includes('核对'))).toBe(true);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════
+// P4-S1：需求快照链路（第 2 轮不再重新执行 M1）
+//
+// 真实缺陷：第 2 轮重新跑 M1，同一段输入的两次抽取结果不同，
+// 「公司基本医疗 social_security + 公司补充医疗 commercial」被降级成
+// 一条 insuranceType=null / coverageNature=unknown，进而让 M3 认为
+// 已有保障信息不足、M4 不再判「该需求已被已有保障满足」。
+// ═══════════════════════════════════════════════════════════════
+
+/** 与 M1 真实输出同形的快照：信息不完整（会触发澄清），但已有保障已确认 */
+function snapshotFixture(): Record<string, unknown> {
+  return {
+    intent: { kind: 'general_planning' },
+    profile: {
+      age: { value: 28, source: 'user_statement', confidence: 'high' },
+      city: { value: '上海', source: 'user_statement', confidence: 'high' },
+      existingCoverage: {
+        value: [
+          {
+            insuranceType: '医疗险',
+            coverageNature: 'social_security',
+            coverageAmount: null,
+            note: '公司基本医疗保险',
+          },
+          {
+            insuranceType: '医疗险',
+            coverageNature: 'commercial',
+            coverageAmount: null,
+            note: '公司补充医疗保险',
+          },
+        ],
+        source: 'user_statement',
+        evidence: '目前公司提供了基本医疗保险和补充医疗保险',
+      },
+    },
+    extractedSignals: [],
+    uncertainties: [],
+    providedEvidence: ['目前公司提供了基本医疗保险和补充医疗保险'],
+    missingCritical: [],
+  };
+}
+
+/** 仅缺收入等字段的需求（用于确认一定会触发澄清） */
+function partialRequirement(): StructuredRequirement {
+  return {
+    intent: { kind: 'general_planning' },
+    profile: {
+      age: ef(28),
+      city: ef('上海'),
+    },
+    decisionConstraints: {},
+    userPreferences: {},
+    extractedSignals: [],
+    uncertainties: [],
+    providedEvidence: [],
+    missingCritical: [],
+  };
+}
+
+describe('Workflow —— 需求快照链路（P4-S1）', () => {
+  it('W1. 第 1 轮没有快照 → M1 正常执行（且只执行一次）', async () => {
+    const extract = vi.fn(async () => partialRequirement());
+
+    const result = await runWorkflow('我 28 岁，在上海工作，有社保', undefined, {
+      extractRequirement: extract,
+      coverageResearchProvider: noopResearch,
+      semanticMatchingProvider: matchedSemantic,
+      products: demoProducts,
+    });
+
+    expect(extract).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe('needs_clarification');
+    expect(result.requirement.profile.age?.value).toBe(28);
+    // 澄清轮必须把 requirement 一起返回，否则前端无法保存快照
+    expect(result.clarification?.questions.length).toBeGreaterThan(0);
+  });
+
+  it('W2. 第 2 轮传入有效快照 → M1 完全不执行，合并在快照上进行', async () => {
+    const extract = vi.fn(async () => {
+      throw new Error('M1 不应在快照路径上被执行');
+    });
+    const merge = vi.fn(async (r: StructuredRequirement) => ({
+      ...r,
+      profile: { ...r.profile, incomeBand: ef('20–30万元') },
+    }));
+
+    const result = await runWorkflow(
+      '我 28 岁，在上海工作，有社保',
+      '收入区间：20–30万元',
+      {
+        extractRequirement: extract,
+        applyAnswer: merge,
+        coverageResearchProvider: noopResearch,
+        semanticMatchingProvider: matchedSemantic,
+        products: demoProducts,
+      },
+      { baseRequirement: snapshotFixture() },
+    );
+
+    expect(extract).not.toHaveBeenCalled();
+    expect(merge).toHaveBeenCalledTimes(1);
+    // 合并的输入必须就是快照本身（而不是重新抽取的结果）：两条已有保障原样带过来
+    const mergeInput = merge.mock.calls[0][0];
+    expect(mergeInput.profile.existingCoverage?.value).toHaveLength(2);
+    expect(result.requirement.profile.incomeBand?.value).toBe('20–30万元');
+    expect(result.status).toBe('completed');
+  });
+
+  it('W3. 快照非法 → 回退 M1，不抛异常、不中断流程', async () => {
+    const extract = vi.fn(async () => partialRequirement());
+
+    const result = await runWorkflow(
+      '我 28 岁，在上海工作',
+      undefined,
+      {
+        extractRequirement: extract,
+        coverageResearchProvider: noopResearch,
+        semanticMatchingProvider: matchedSemantic,
+        products: demoProducts,
+      },
+      { baseRequirement: { profile: {} } },
+    );
+
+    expect(extract).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe('needs_clarification');
+  });
+
+  it('W4. M3 及下游读到的是同一份合并后的快照', async () => {
+    const merged: StructuredRequirement = {
+      ...partialRequirement(),
+      profile: { ...partialRequirement().profile, incomeBand: ef('20–30万元') },
+      purchaseGoal: ef('医疗费用保障' as const, { evidence: '担心住院' }),
+    };
+
+    const result = await runWorkflow(
+      '我 28 岁，在上海工作，有社保',
+      '收入区间：20–30万元',
+      {
+        extractRequirement: async () => {
+          throw new Error('不应执行 M1');
+        },
+        applyAnswer: async () => merged,
+        coverageResearchProvider: noopResearch,
+        semanticMatchingProvider: matchedSemantic,
+        products: demoProducts,
+      },
+      { baseRequirement: snapshotFixture() },
+    );
+
+    // M3 的输出必须能由「同一份 requirement」确定性复现
+    expect(result.requirement).toBe(merged);
+    expect(result.gaps).toEqual(analyzeGaps(merged));
+    // M5 报告与 M4 候选都基于这份 requirement 产生（不是另一份数据）
+    expect(result.report).toBeDefined();
+    expect(result.advisor).toBeDefined();
+  });
+
+  it('W5. 真实 mergeAnswer 路径：快照中的两条已有保障不会被降级或合并成一条', async () => {
+    const result = await runWorkflow(
+      '我 28 岁，在上海工作，公司有基本医疗和补充医疗',
+      '收入区间：20–30万元',
+      {
+        extractRequirement: async () => {
+          throw new Error('不应执行 M1');
+        },
+        // 真实合并逻辑：回答只补收入字段，未提已有保障
+        applyAnswer: async (r) =>
+          mergeAnswer(r, {
+            intent: null,
+            profile: { incomeBand: ef('20–30万元') },
+            decisionConstraints: {},
+            userPreferences: {},
+            extractedSignals: [],
+            uncertainties: [],
+            providedEvidence: [],
+            missingCritical: [],
+          }),
+        coverageResearchProvider: noopResearch,
+        semanticMatchingProvider: matchedSemantic,
+        products: demoProducts,
+      },
+      { baseRequirement: snapshotFixture() },
+    );
+
+    const coverage = result.requirement.profile.existingCoverage?.value ?? [];
+    expect(coverage).toHaveLength(2);
+    expect(coverage.map((c) => c.coverageNature)).toEqual(['social_security', 'commercial']);
+    expect(result.requirement.profile.incomeBand?.value).toBe('20–30万元');
+  });
+
+  it('W6. 缺少快照的旧请求行为不变（回退 M1）', async () => {
+    const extract = vi.fn(async () => partialRequirement());
+
+    await runWorkflow('我 28 岁，在上海工作', '收入区间：20–30万元', {
+      extractRequirement: extract,
+      applyAnswer: async (r) => r,
+      coverageResearchProvider: noopResearch,
+      semanticMatchingProvider: matchedSemantic,
+      products: demoProducts,
+    });
+
+    expect(extract).toHaveBeenCalledTimes(1);
+  });
+
+  it('W7. 快照 + 真实 mergeAnswer：第二轮只补充补充医疗的承保公司 → 两条记录都进 M3', async () => {
+    // 模拟 M2 的真实输出：本次只提到「公司补充医疗的承保公司是 A 公司」这一条
+    const answer: StructuredRequirement = {
+      intent: null,
+      profile: {
+        existingCoverage: {
+          value: [
+            {
+              insuranceType: '医疗险',
+              coverageNature: 'commercial',
+              coverageAmount: null,
+              note: '公司补充医疗保险',
+              company: 'A公司',
+            },
+          ],
+          source: 'user_confirmed',
+          evidence: '公司补充医疗保险的承保公司是A公司',
+        },
+      },
+      decisionConstraints: {},
+      userPreferences: {},
+      extractedSignals: [],
+      uncertainties: [],
+      providedEvidence: [],
+      missingCritical: [],
+    };
+
+    const result = await runWorkflow(
+      '我 28 岁，在上海工作，公司有基本医疗和补充医疗',
+      '公司补充医疗保险的承保公司是A公司',
+      {
+        extractRequirement: async () => {
+          throw new Error('不应执行 M1');
+        },
+        // 真实合并逻辑（增量合并），只是跳过 LLM 解析这一步
+        applyAnswer: async (r) => mergeAnswer(r, answer),
+        coverageResearchProvider: noopResearch,
+        semanticMatchingProvider: matchedSemantic,
+        products: demoProducts,
+      },
+      { baseRequirement: snapshotFixture() },
+    );
+
+    const coverage = result.requirement.profile.existingCoverage?.value ?? [];
+    // 补充一条信息没有删掉「公司基本医疗保险」
+    expect(coverage).toHaveLength(2);
+    expect(coverage[0].note).toBe('公司基本医疗保险');
+    expect(coverage[0].coverageNature).toBe('social_security');
+    expect(coverage[0].company).toBeUndefined();
+    // 被补充的那条拿到了承保公司
+    expect(coverage[1].note).toBe('公司补充医疗保险');
+    expect(coverage[1].company).toBe('A公司');
+    // M3.5 读到的是合并后的两条（不是残缺的一条）
+    expect(result.existingCoverage).toHaveLength(2);
   });
 });
