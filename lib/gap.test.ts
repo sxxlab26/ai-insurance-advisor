@@ -57,7 +57,8 @@ describe('M3 —— 医疗风险（medical）', () => {
       makeReq({
         purchaseGoal: field('医疗费用保障' as const, { evidence: '我很担心以后住院花很多钱' }),
         profile: {
-          existingCoverage: field([] as ExistingCoverage[], {
+          // 「明确没有」必须走 explicitlyMissingCoverage；existingCoverage 不承载否定语义（R1）
+          explicitlyMissingCoverage: field<InsuranceType[]>(['医疗险'], {
             source: 'user_statement',
             evidence: '我没有商业医疗保险',
           }),
@@ -181,9 +182,13 @@ describe('M3 —— 关键不变量与整体不确定性', () => {
     const a = analyzeGaps(
       makeReq({
         purchaseGoal: field('医疗费用保障' as const, { evidence: '担心住院' }),
-        profile: { existingCoverage: field([] as ExistingCoverage[], { evidence: '没有保险' }) },
+        profile: {
+          explicitlyMissingCoverage: field<InsuranceType[]>(['医疗险'], { evidence: '没有保险' }),
+        },
       }),
     );
+    // 前提自证：本用例确实产生了 confirmed（否则下一条不变量断言会空转）
+    expect(a.gaps.some((g) => g.status === 'confirmed')).toBe(true);
     for (const g of a.gaps) {
       if (g.status === 'confirmed') expect(g.evidence.length).toBeGreaterThan(0);
     }
@@ -204,7 +209,9 @@ describe('M3 —— 关键不变量与整体不确定性', () => {
     const a = analyzeGaps(
       makeReq({
         purchaseGoal: field('医疗费用保障' as const, { evidence: '担心住院' }),
-        profile: { existingCoverage: field([] as ExistingCoverage[], { evidence: '没有保险' }) },
+        profile: {
+          explicitlyMissingCoverage: field<InsuranceType[]>(['医疗险'], { evidence: '没有保险' }),
+        },
       }),
     );
     expect(a.overallUncertainty).toBe('low');
@@ -407,7 +414,7 @@ describe('M3 —— Coverage Audit（coverage_gap_check，P3-T04 Step 3）', () 
         intent: { kind: 'coverage_gap_check' },
         purchaseGoal: field('重疾风险保障' as const, { evidence: '我很担心得大病' }),
         profile: {
-          existingCoverage: field<ExistingCoverage[]>([], {
+          explicitlyMissingCoverage: field<InsuranceType[]>(['重疾险'], {
             source: 'user_statement',
             evidence: '我没有商业重疾险',
           }),

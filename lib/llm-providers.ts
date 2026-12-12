@@ -9,7 +9,7 @@
  * - 证据不足时如实 uncertain / unknown，不假装确定。
  */
 
-import { completeJson } from '@/lib/llm';
+import { completeJson, LLM_TIMEOUT_MS, type LlmCallObserver } from '@/lib/llm';
 import { GAP_TYPES } from '@/lib/types';
 import type {
   CoverageDetails,
@@ -35,6 +35,18 @@ import type {
   ProductExplanationInput,
   ProductExplanationProvider,
 } from '@/lib/product-advisor';
+
+// ─────────────────────────────────────────────────────────────
+// 调用上下文（观测 / 预算）：不影响业务判断，只影响超时与日志
+// ─────────────────────────────────────────────────────────────
+
+/** provider 级调用上下文：整体请求预算 + 调用观测回调 */
+export interface LlmProviderOptions {
+  /** 本次 HTTP 请求的截止时间（epoch ms）；缺省不限 */
+  deadline?: number;
+  /** 调用级观测回调（耗时 / 成败 / token） */
+  observer?: LlmCallObserver;
+}
 
 // ─────────────────────────────────────────────────────────────
 // 归一化（确定性，保证 LLM 输出符合结构）
@@ -160,7 +172,10 @@ const SEMANTIC_SYSTEM_PROMPT = `你是「AI 保险需求分析与产品决策支
 
 /** 真实 LLM 版 M4 语义匹配 provider（可注入知识检索器，作为「参考知识」增强，不改变输出结构） */
 export class LlmProductSemanticMatchingProvider implements ProductSemanticMatchingProvider {
-  constructor(private readonly retriever: KnowledgeRetriever = new LocalKnowledgeRetriever()) {}
+  constructor(
+    private readonly retriever: KnowledgeRetriever = new LocalKnowledgeRetriever(),
+    private readonly options: LlmProviderOptions = {},
+  ) {}
 
   async match(input: ProductSemanticMatchingInput): Promise<ProductSemanticMatchingResult> {
     const knowledge = this.retriever.retrieve({
@@ -187,7 +202,12 @@ export class LlmProductSemanticMatchingProvider implements ProductSemanticMatchi
     });
 
     try {
-      const raw = await completeJson<unknown>(SEMANTIC_SYSTEM_PROMPT, user);
+      const raw = await completeJson<unknown>(SEMANTIC_SYSTEM_PROMPT, user, {
+        label: 'm4.match',
+        timeoutMs: LLM_TIMEOUT_MS.semantic,
+        deadline: this.options.deadline,
+        observer: this.options.observer,
+      });
       return normalizeSemanticMatchingResult(raw);
     } catch {
       // LLM 失败 / 解析失败 → 保守回退，不假装确定
@@ -229,6 +249,8 @@ const EXPLANATION_SYSTEM_PROMPT = `你是「AI 保险需求分析与产品决策
 
 /** 真实 LLM 版 M5 解释 provider */
 export class LlmProductExplanationProvider implements ProductExplanationProvider {
+  constructor(private readonly options: LlmProviderOptions = {}) {}
+
   async explain(input: ProductExplanationInput): Promise<ProductExplanation> {
     const user = JSON.stringify({
       用户需求: requirementFacts(input.requirement),
@@ -255,7 +277,12 @@ export class LlmProductExplanationProvider implements ProductExplanationProvider
     });
 
     try {
-      const raw = await completeJson<unknown>(EXPLANATION_SYSTEM_PROMPT, user);
+      const raw = await completeJson<unknown>(EXPLANATION_SYSTEM_PROMPT, user, {
+        label: 'm5.explain',
+        timeoutMs: LLM_TIMEOUT_MS.explain,
+        deadline: this.options.deadline,
+        observer: this.options.observer,
+      });
       return normalizeProductExplanation(raw);
     } catch {
       return {
@@ -344,6 +371,8 @@ function normalizeCoverageDetails(raw: unknown, insuranceType: InsuranceType): C
 
 /** 真实 LLM 版 M3.5 已有保障分析 provider */
 export class LlmCoverageResearchProvider implements CoverageResearchProvider {
+  constructor(private readonly options: LlmProviderOptions = {}) {}
+
   async research(query: CoverageResearchQuery): Promise<CoverageResearchResult> {
     const insuranceType = query.insuranceType;
     if (!insuranceType) {
@@ -360,7 +389,12 @@ export class LlmCoverageResearchProvider implements CoverageResearchProvider {
     });
 
     try {
-      const raw = await completeJson<unknown>(COVERAGE_RESEARCH_SYSTEM_PROMPT, user);
+      const raw = await completeJson<unknown>(COVERAGE_RESEARCH_SYSTEM_PROMPT, user, {
+        label: 'm35.research',
+        timeoutMs: LLM_TIMEOUT_MS.coverage,
+        deadline: this.options.deadline,
+        observer: this.options.observer,
+      });
       return {
         status: 'completed',
         coverageDetails: normalizeCoverageDetails(raw, insuranceType),

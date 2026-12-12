@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
-import { runWorkflow } from '@/lib/workflow';
+import { runWorkflow, type WorkflowStageTrace } from '@/lib/workflow';
+import { WorkflowBudgetError } from '@/lib/errors';
 import { analyzeGaps } from '@/lib/gap';
 import { mergeAnswer } from '@/lib/clarification';
 import { demoProducts } from '@/data/demo-products';
@@ -250,7 +251,8 @@ describe('Workflow E2E', () => {
       intent: { kind: 'coverage_gap_check' },
       profile: {
         ...completeProfile(),
-        existingCoverage: ef<ExistingCoverage[]>([], { evidence: '我没有商业重疾险' }),
+        // 「明确没有重疾险」由 explicitlyMissingCoverage 表达（R1：空数组不再等于明确没有）
+        explicitlyMissingCoverage: ef<InsuranceType[]>(['重疾险'], { evidence: '我没有商业重疾险' }),
       },
       purchaseGoal: ef('重疾风险保障' as const, { evidence: '我比较担心重疾风险' }),
       decisionConstraints: {},
@@ -741,5 +743,158 @@ describe('Workflow —— 需求快照链路（P4-S1）', () => {
     expect(coverage[1].company).toBe('A公司');
     // M3.5 读到的是合并后的两条（不是残缺的一条）
     expect(result.existingCoverage).toHaveLength(2);
+  });
+});
+
+/**
+ * Workflow —— 阶段耗时追踪与整体预算（P0-4 日志基础 + 超时保护）。
+ * 只用 mock 依赖，不真实调用模型；验证「阶段顺序 / 轮次 / 调用计数 / 预算中断」。
+ */
+describe('Workflow —— 阶段追踪与整体预算', () => {
+  function requirementFixture(): StructuredRequirement {
+    return {
+      intent: null,
+      profile: completeProfile(),
+      purchaseGoal: ef('医疗费用保障' as const, { evidence: '担心生病住院' }),
+      decisionConstraints: {},
+      userPreferences: {},
+      extractedSignals: [],
+      uncertainties: [],
+      providedEvidence: [],
+      missingCritical: [],
+    };
+  }
+
+  const deps = (extract: (input: string) => Promise<StructuredRequirement>) => ({
+    extractRequirement: extract,
+    applyAnswer: async (r: StructuredRequirement) => r,
+    coverageResearchProvider: noopResearch,
+    semanticMatchingProvider: matchedSemantic,
+    products: demoProducts,
+  });
+
+  it('第 1 轮上报 m1→m5 六个阶段，round=1，未注入模型时 llmCalls=0', async () => {
+    const traces: WorkflowStageTrace[] = [];
+    let extractCalls = 0;
+
+    const result = await runWorkflow(
+      '我今年24岁，预算一年5000，担心生病住院',
+      undefined,
+      deps(async () => {
+        extractCalls += 1;
+        return requirementFixture();
+      }),
+      { onStage: (t) => traces.push(t) },
+    );
+
+    expect(result.status).toBe('completed');
+    expect(extractCalls).toBe(1);
+    expect(traces.map((t) => t.stage)).toEqual(['m1', 'm2', 'm3', 'm35', 'm4', 'm5']);
+    expect(traces.every((t) => t.ok)).toBe(true);
+    expect(traces.every((t) => t.round === 1)).toBe(true);
+    // mock provider 不走 LLM，计数应为 0（说明计数只统计真实模型调用）
+    expect(traces.every((t) => t.llmCalls === 0)).toBe(true);
+    expect(traces.every((t) => t.durationMs >= 0)).toBe(true);
+  });
+
+  it('需要澄清时流程停在 m2，不进入 M3.5 / M4（不浪费模型调用）', async () => {
+    const traces: WorkflowStageTrace[] = [];
+    const result = await runWorkflow(
+      '随便看看',
+      undefined,
+      {
+        extractRequirement: async () => ({
+          intent: null,
+          profile: {},
+          decisionConstraints: {},
+          userPreferences: {},
+          extractedSignals: [],
+          uncertainties: [],
+          providedEvidence: [],
+          missingCritical: [],
+        }),
+        applyAnswer: async (r: StructuredRequirement) => r,
+        coverageResearchProvider: noopResearch,
+        semanticMatchingProvider: matchedSemantic,
+        products: demoProducts,
+      },
+      { onStage: (t) => traces.push(t) },
+    );
+
+    expect(result.status).toBe('needs_clarification');
+    expect(traces.map((t) => t.stage)).toEqual(['m1', 'm2']);
+  });
+
+  it('第 2 轮（有效快照）跳过 M1，round=2', async () => {
+    const traces: WorkflowStageTrace[] = [];
+    const result = await runWorkflow(
+      '我 28 岁，在上海工作，公司有基本医疗和补充医疗',
+      '补充医疗的保额是 30 万',
+      {
+        extractRequirement: async () => {
+          throw new Error('第 2 轮不应执行 M1');
+        },
+        applyAnswer: async (r: StructuredRequirement) => r,
+        coverageResearchProvider: noopResearch,
+        semanticMatchingProvider: matchedSemantic,
+        products: demoProducts,
+      },
+      { baseRequirement: snapshotFixture(), onStage: (t) => traces.push(t) },
+    );
+
+    expect(result.status).toBe('completed');
+    expect(traces.map((t) => t.stage)).not.toContain('m1');
+    expect(traces.every((t) => t.round === 2)).toBe(true);
+  });
+
+  it('M4 阶段上报通过硬过滤的产品数', async () => {
+    const traces: WorkflowStageTrace[] = [];
+    await runWorkflow(
+      '我今年24岁，预算一年5000，担心生病住院',
+      undefined,
+      deps(async () => requirementFixture()),
+      { onStage: (t) => traces.push(t) },
+    );
+
+    const m4 = traces.find((t) => t.stage === 'm4');
+    expect(m4?.productsPassed).toBeGreaterThan(0);
+  });
+
+  it('整体预算耗尽 → 抛 WorkflowBudgetError，并上报 budget_exceeded', async () => {
+    const traces: WorkflowStageTrace[] = [];
+    let extractCalls = 0;
+
+    await expect(
+      runWorkflow(
+        '我今年24岁，预算一年5000，担心生病住院',
+        undefined,
+        deps(async () => {
+          extractCalls += 1;
+          return requirementFixture();
+        }),
+        { deadline: Date.now() - 1, onStage: (t) => traces.push(t) },
+      ),
+    ).rejects.toBeInstanceOf(WorkflowBudgetError);
+
+    // 预算已在入口耗尽：M1 不应被调用，直接失败而不是先跑一半再被平台杀掉
+    expect(extractCalls).toBe(0);
+    expect(traces[0]).toMatchObject({ stage: 'm1', ok: false, errorKind: 'budget_exceeded' });
+  });
+
+  it('观测回调抛错不影响分析结果', async () => {
+    const result = await runWorkflow(
+      '我今年24岁，预算一年5000，担心生病住院',
+      undefined,
+      deps(async () => requirementFixture()),
+      {
+        onStage: () => {
+          throw new Error('log sink boom');
+        },
+        onLlmCall: () => {
+          throw new Error('log sink boom');
+        },
+      },
+    );
+    expect(result.status).toBe('completed');
   });
 });

@@ -15,6 +15,7 @@ import type {
 } from "@/lib/types";
 import { getProductDetailUrl } from "@/lib/product-advisor";
 import { buildAnalyzeBody } from "@/lib/analyze-payload";
+import { CLIENT_TIMEOUT_MS, describeFailure, waitingHint } from "@/lib/ui-feedback";
 
 /** /api/analyze 返回体的前端投影（只取前端需要的字段，忽略内部结构） */
 type ApiResult = {
@@ -31,6 +32,8 @@ type ApiResult = {
   existingCoverage?: ExistingCoverageAnalysis[];
   advisor?: { candidates: Candidate[]; summary: CandidateSummary };
   error?: string;
+  /** 服务端稳定错误码（区分超时 / 限流 / 上游错误 / 内部错误） */
+  code?: string;
 };
 
 type Phase = "idle" | "loading" | "clarification" | "completed" | "error";
@@ -489,11 +492,12 @@ export default function AdvisorApp() {
   const inFlight = useRef(false);
 
   useEffect(() => {
-    if (phase !== "loading") return;
+    // 首次分析（loading）与澄清页提交（submitting）都需要计时反馈
+    if (phase !== "loading" && !submitting) return;
     // 只在回调里自增，避免在 effect 体内同步 setState
     const timer = window.setInterval(() => setElapsed((s) => s + 1), 1000);
     return () => window.clearInterval(timer);
-  }, [phase]);
+  }, [phase, submitting]);
 
   async function analyze(
     nextInput: string,
@@ -503,8 +507,9 @@ export default function AdvisorApp() {
   ) {
     if (inFlight.current) return;
     inFlight.current = true;
+    // 两轮都重新计时：澄清页提交同样需要「已等待 N 秒」的反馈
+    setElapsed(0);
     if (origin === "start") {
-      setElapsed(0);
       setPhase("loading");
     } else {
       setSubmitting(true);
@@ -512,15 +517,25 @@ export default function AdvisorApp() {
     setError(null);
     setSubmitError(null);
     setBlankError(null);
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), CLIENT_TIMEOUT_MS);
     try {
       const res = await fetch("/api/analyze", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(buildAnalyzeBody(nextInput, clarificationAnswer, baseRequirement)),
+        signal: controller.signal,
       });
-      const data = (await res.json()) as ApiResult;
-      if (!res.ok || data.error) {
-        const message = data.error ?? "请求失败，请稍后重试";
+      // 网关错误（如平台 504）可能返回 HTML，解析失败不能当成成功
+      const data = (await res.json().catch(() => null)) as ApiResult | null;
+      if (!res.ok || data === null || data.error) {
+        const message = describeFailure(
+          data?.code,
+          res.status === 504
+            ? "服务端处理超时，这次分析没有完成。可以重试。"
+            : "请求失败，请稍后重试。",
+        );
         // 澄清页失败：留在原页面，已填答案与补充说明全部保留，可直接重试
         if (origin === "answer") {
           setSubmitError(message);
@@ -544,8 +559,12 @@ export default function AdvisorApp() {
       setCandidateSummary(data.advisor?.summary ?? null);
       setCoverageAnalyses(data.existingCoverage ?? []);
       setPhase("completed");
-    } catch {
-      const message = "网络错误，请稍后重试";
+    } catch (err) {
+      // 区分「自己被超时取消」与「网络异常」：不把两种情况混成一句话
+      const aborted = err instanceof DOMException && err.name === "AbortError";
+      const message = aborted
+        ? "等待超过 4 分钟，已停止本次请求。分析可能没有完成，可以重试。"
+        : "网络错误，请求没有送达或连接中断。请检查网络后重试。";
       if (origin === "answer") {
         setSubmitError(message);
       } else {
@@ -553,6 +572,7 @@ export default function AdvisorApp() {
         setPhase("error");
       }
     } finally {
+      window.clearTimeout(timer);
       inFlight.current = false;
       setSubmitting(false);
     }
@@ -637,6 +657,20 @@ export default function AdvisorApp() {
     setSnapshot(null);
   }
 
+  /**
+   * 错误页「返回首页」：清空分析状态，但把用户原始描述留在输入框里，可以直接改完重试。
+   *
+   * 不能给 reset 加参数：ClarificationView / ReportView 里是 `onClick={onReset}`，
+   * React 会把 MouseEvent 当成第一个实参传进来（setInput 就会收到一个事件对象）。
+   * 所以用独立 handler：先取 lastInput（reset 会清空它），reset 之后再写回输入框。
+   * 正常新建分析（handleStart）仍然走原来的清理逻辑，行为不变。
+   */
+  function restartWithDescription() {
+    const text = lastInput;
+    reset();
+    setInput(text);
+  }
+
   return (
     <div className="flex min-h-screen flex-col bg-zinc-50 text-zinc-900">
       <header className="border-b border-zinc-200 bg-white">
@@ -686,6 +720,7 @@ export default function AdvisorApp() {
             answers={answers}
             notes={notes}
             submitting={submitting}
+            elapsed={elapsed}
             blankError={blankError}
             submitError={submitError}
             onFieldChange={(field, v) => {
@@ -719,7 +754,7 @@ export default function AdvisorApp() {
               <button type="button" onClick={() => void analyze(lastInput)} className={BTN_PRIMARY}>
                 重试
               </button>
-              <button type="button" onClick={reset} className={BTN_GHOST}>
+              <button type="button" onClick={restartWithDescription} className={BTN_GHOST}>
                 返回首页
               </button>
             </div>
@@ -732,6 +767,7 @@ export default function AdvisorApp() {
 
 /** 分析中的等待界面：真实模型耗时可能较长，需要明确的「仍在运行」反馈 */
 function LoadingView({ elapsed }: { elapsed: number }) {
+  const stage = elapsed < 30 ? 0 : elapsed < 60 ? 1 : 2;
   return (
     <section className="mx-auto max-w-md py-12 text-center" role="status" aria-live="polite">
       <span
@@ -739,15 +775,16 @@ function LoadingView({ elapsed }: { elapsed: number }) {
         className="mx-auto block h-9 w-9 animate-spin rounded-full border-[3px] border-zinc-200 border-t-teal-700"
       />
       <h1 className="mt-5 text-lg font-semibold text-zinc-900">正在分析你的描述</h1>
-      <p className="mt-2 text-sm leading-6 text-zinc-600">
-        识别需求 → 检查信息是否充分 → 生成保障分析
-      </p>
+      <p className="mt-2 text-sm leading-6 text-zinc-600">{waitingHint(elapsed)}</p>
       <p className="mt-4 text-xs tabular-nums text-zinc-400">已等待 {elapsed} 秒 · 请勿重复提交</p>
-      {elapsed >= 30 && (
+      {stage === 2 && (
         <p className="mx-auto mt-3 max-w-xs text-xs leading-5 text-zinc-500">
-          这一步需要调用模型，用时偏长是正常的，请不要刷新或关闭页面。
+          如果超过 4 分钟仍没有结果，页面会自动停止并提示重试，不会一直停在等待状态。
         </p>
       )}
+      <p className="mx-auto mt-4 max-w-xs text-[11px] leading-5 text-zinc-400">
+        以上提示按等待时长估算，不代表后端实际处理进度。
+      </p>
     </section>
   );
 }
@@ -932,6 +969,7 @@ export function ClarificationView({
   answers,
   notes,
   submitting,
+  elapsed,
   blankError,
   submitError,
   onFieldChange,
@@ -944,6 +982,7 @@ export function ClarificationView({
   answers: Record<string, string | string[]>;
   notes: string;
   submitting: boolean;
+  elapsed: number;
   blankError: { kind: "empty" | "skipped"; message: string } | null;
   submitError: string | null;
   onFieldChange: (field: string, v: string | string[]) => void;
@@ -955,6 +994,12 @@ export function ClarificationView({
   // 口径与 buildAnswerText 一致：只有会真正提交的题才算「已回答」，选了跳过项的单列为「已跳过」
   const { answered, skipped } = countAnswerProgress(questions, answers);
   const pct = total === 0 ? 0 : Math.round((answered / total) * 100);
+  // 提交中：按等待时长给出「仍在运行」的反馈，超过 30 秒起补充说明
+  const submitHint = submitting
+    ? elapsed < 30
+      ? `正在分析，已等待 ${elapsed} 秒，请不要重复提交。`
+      : `正在分析，已等待 ${elapsed} 秒。模型响应较慢时会更久，请不要刷新页面。`
+    : "提交后会生成保障分析报告。";
 
   return (
     <div className="space-y-4">
@@ -1118,11 +1163,11 @@ export function ClarificationView({
             {submitting ? "正在分析…" : "提交回答"}
           </button>
           <p className="hidden text-xs leading-5 text-zinc-500 sm:block">
-            {submitting ? "正在分析，请不要重复提交。" : "提交后会生成保障分析报告。"}
+            {submitHint}
           </p>
         </div>
         <p className="mt-2 text-center text-[11px] leading-5 text-zinc-400 sm:hidden">
-          {submitting ? "正在分析，请不要重复提交。" : "提交后会生成保障分析报告。"}
+          {submitHint}
         </p>
       </div>
     </div>

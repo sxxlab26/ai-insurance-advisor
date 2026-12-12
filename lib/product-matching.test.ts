@@ -4,8 +4,10 @@ import {
   computeRemainingNeeds,
   hardFilterProduct,
   matchProducts,
+  M4_CONCURRENCY,
   MockProductSemanticMatchingProvider,
 } from '@/lib/product-matching';
+import type { ProductSemanticMatchingProvider } from '@/lib/product-matching';
 import type {
   CoverageGap,
   ExistingCoverageAnalysis,
@@ -556,5 +558,179 @@ describe('M4 —— coverage_gap_check 审计模式（P3-T04 Step 4）', () => {
       provider('matched'),
     );
     expect(potential.matches.map((m) => m.productId)).toContain('demo-medical-a');
+  });
+});
+
+/**
+ * M4 —— 语义匹配并发化（P0-1）。
+ * 验证：并发上限生效、结果顺序仍由产品目录决定、单项失败只降级不中断。
+ */
+describe('M4 —— 语义匹配并发（并发上限 / 顺序 / 失败隔离）', () => {
+  /** 构造 n 个同险种、可通过硬过滤的产品（复制 demo 产品，仅换 id / name） */
+  function manyMedicalProducts(n: number): Product[] {
+    return Array.from({ length: n }, (_, i) => ({
+      ...medicalA,
+      id: `bulk-medical-${i}`,
+      name: `批量医疗险${i}`,
+    }));
+  }
+
+  function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  it('同时在飞的模型调用数不超过上限，且确实并行', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const calls: string[] = [];
+
+    const slowProvider: ProductSemanticMatchingProvider = {
+      async match(input) {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        calls.push(input.product.id);
+        await sleep(15);
+        inFlight -= 1;
+        return {
+          matchStatus: 'matched',
+          matchedNeeds: ['medical'],
+          unmatchedNeeds: [],
+          evidence: [input.product.id],
+          unknownAreas: [],
+        };
+      },
+    };
+
+    const products = manyMedicalProducts(9);
+    const started = Date.now();
+    const result = await matchProducts(
+      makeRequirement({ age: field(30) }),
+      makeGaps([gap('medical')]),
+      [],
+      products,
+      slowProvider,
+    );
+    const elapsed = Date.now() - started;
+
+    expect(result.matches).toHaveLength(9);
+    expect(calls).toHaveLength(9);
+    // 上限 4：9 个各 15ms，串行至少 135ms，受控并发应显著更快
+    expect(maxInFlight).toBeLessThanOrEqual(M4_CONCURRENCY);
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(elapsed).toBeLessThan(9 * 15);
+  });
+
+  it('结果顺序 = 产品目录顺序（首个产品最慢也不会被排到后面）', async () => {
+    const products = manyMedicalProducts(5);
+    const outOfOrderProvider: ProductSemanticMatchingProvider = {
+      async match(input) {
+        // 第 0 个最慢，最后完成
+        await sleep(input.product.id === 'bulk-medical-0' ? 60 : 5);
+        return {
+          matchStatus: 'matched',
+          matchedNeeds: ['medical'],
+          unmatchedNeeds: [],
+          evidence: [input.product.id],
+          unknownAreas: [],
+        };
+      },
+    };
+
+    const result = await matchProducts(
+      makeRequirement({ age: field(30) }),
+      makeGaps([gap('medical')]),
+      [],
+      products,
+      outOfOrderProvider,
+    );
+
+    expect(result.matches.map((m) => m.productId)).toEqual(products.map((p) => p.id));
+    // 语义匹配的 evidence 也按同一顺序回填，没有错位（hardFilter evidence 在前，语义在后）
+    expect(result.matches.map((m) => m.evidence[m.evidence.length - 1])).toEqual(
+      products.map((p) => p.id),
+    );
+  });
+
+  it('单个产品抛错 → 只该产品降级为 uncertain，其他产品照常返回', async () => {
+    const products = manyMedicalProducts(4);
+    const flakyProvider: ProductSemanticMatchingProvider = {
+      async match(input) {
+        await sleep(5);
+        if (input.product.id === 'bulk-medical-2') throw new Error('upstream boom');
+        return {
+          matchStatus: 'matched',
+          matchedNeeds: ['medical'],
+          unmatchedNeeds: [],
+          evidence: [input.product.id],
+          unknownAreas: [],
+        };
+      },
+    };
+
+    const result = await matchProducts(
+      makeRequirement({ age: field(30) }),
+      makeGaps([gap('medical')]),
+      [],
+      products,
+      flakyProvider,
+    );
+
+    expect(result.matches).toHaveLength(4);
+    const failed = result.matches.find((m) => m.productId === 'bulk-medical-2');
+    expect(failed?.matchStatus).toBe('uncertain');
+    expect(failed?.unknownAreas.join()).toContain('语义匹配调用失败');
+    // 其余产品不受影响
+    for (const id of ['bulk-medical-0', 'bulk-medical-1', 'bulk-medical-3']) {
+      expect(result.matches.find((m) => m.productId === id)?.matchStatus).toBe('matched');
+    }
+  });
+
+  it('只对通过硬过滤的产品调用模型（被淘汰的产品不消耗调用）', async () => {
+    const calls: string[] = [];
+    const countingProvider: ProductSemanticMatchingProvider = {
+      async match(input) {
+        calls.push(input.product.id);
+        return {
+          matchStatus: 'matched',
+          matchedNeeds: ['medical'],
+          unmatchedNeeds: [],
+          evidence: [],
+          unknownAreas: [],
+        };
+      },
+    };
+
+    const result = await matchProducts(
+      makeRequirement({ age: field(30) }),
+      makeGaps([gap('medical')]),
+      [],
+      demoProducts,
+      countingProvider,
+    );
+
+    // demo 目录中医疗类只有 a / b 在售，offline 与其他险种都被硬过滤
+    expect(result.matches.map((m) => m.productId).sort()).toEqual([
+      'demo-medical-a',
+      'demo-medical-b',
+    ]);
+    expect(calls.sort()).toEqual(['demo-medical-a', 'demo-medical-b']);
+    expect(result.filteredOutProducts.length).toBe(demoProducts.length - 2);
+  });
+
+  it('并发化不改变结果结构（字段集合与串行版本一致）', async () => {
+    const result = await matchProducts(
+      makeRequirement({ age: field(30), city: field('上海'), occupation: field('产品经理') }),
+      makeGaps([gap('medical')]),
+      [],
+      demoProducts,
+      provider('partial'),
+    );
+
+    for (const m of result.matches) {
+      expect(Object.keys(m).sort()).toEqual(
+        ['constraints', 'evidence', 'matchStatus', 'matchedNeeds', 'productId', 'unmatchedNeeds', 'unknownAreas'].sort(),
+      );
+      expect(m.matchStatus).toBe('partial');
+    }
   });
 });

@@ -67,11 +67,25 @@ describe('existingCoverage 提取归一化（parseExtractionResult）', () => {
     expect(ec![1]).toEqual({ insuranceType: '重疾险', coverageAmount: '30万', coverageNature: 'commercial' });
   });
 
-  it('b. 没有已有保障 → existingCoverage 为 []（不 undefined）', () => {
+  /**
+   * R1 语义修正（旧断言锁定的是被修复的缺陷本身）：
+   * 空数组曾被保留为 `[]`，下游 gap.ts 把它读成「用户明确没有任何保障」，
+   * 于是「M1 没提取到保障」会被判成明确缺失。现在 empty → 字段缺省（UNKNOWN），
+   * 「明确没有」只能由 explicitlyMissingCoverage 表达。
+   */
+  it('b. 没有已有保障（空数组）→ existingCoverage 缺省（undefined），即 UNKNOWN', () => {
     const ec = existingCoverageOf(
       json({ profile: { existingCoverage: { value: [], source: 'user_statement', evidence: '我没有保险' } } }),
     );
-    expect(ec).toEqual([]);
+    expect(ec).toBeUndefined();
+  });
+
+  it('b2. 空数组不会被改写成 explicitlyMissingCoverage（两种事实不可互相顶替）', () => {
+    const out = parseExtractionResult(
+      json({ profile: { existingCoverage: { value: [], source: 'user_statement', evidence: '我没有保险' } } }),
+    );
+    expect(out.profile.existingCoverage).toBeUndefined();
+    expect(out.profile.explicitlyMissingCoverage).toBeUndefined();
   });
 
   it('c. 没有商业医疗险但有社保 → 社保条目保留，非空', () => {

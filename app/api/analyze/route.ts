@@ -1,7 +1,37 @@
-import { runWorkflow } from '@/lib/workflow';
+import { runWorkflow, type WorkflowStageTrace } from '@/lib/workflow';
+import { toApiError } from '@/lib/errors';
 
 /** 服务端 Node.js 运行时（依赖 process.env.XINYUN_API_KEY，不暴露给客户端） */
 export const runtime = 'nodejs';
+
+/**
+ * 函数最大执行时长（秒）。@see https://vercel.com/docs/functions/configuring-functions/duration
+ * - Pro / Enterprise（含 Fluid Compute）：上限 300s；
+ * - Hobby：上限 60s（若部署在 Hobby，需下调到 60，并接受完整分析无法一次跑完）。
+ * 应用内部预算 REQUEST_BUDGET_MS 比该值小，保证「先由应用返回可读错误」，而不是被平台硬杀成 504 HTML。
+ */
+export const maxDuration = 300;
+
+/**
+ * 单次 HTTP 请求的总预算（ms），按轮次区分 —— 两轮的模型负载完全不同：
+ *
+ * - 第一轮：只有 M1 一个模型调用（M2 判定为纯确定性），M1 可独占预算，
+ *   取值 190s = M1 单次上限 180s + 10s 余量（序列化 / 日志 / 网络抖动）。
+ * - 第二轮：不跑 M1，但要塞下 M2 自由文本合并（≤90s）+ M3.5（~12s）+ M4（35–90s），
+ *   取值 210s 与之相容。
+ *
+ * 两个值都小于前端超时（240s，lib/ui-feedback.ts）与 maxDuration（300s），
+ * 保证「后端主动返回可读错误」先于「前端断开」发生。
+ */
+export const ROUND1_BUDGET_MS = 190_000;
+export const REQUEST_BUDGET_MS = 210_000;
+
+type LogPayload = Record<string, unknown>;
+
+/** 单行 JSON 日志：可在 Vercel Logs 里按 tag/requestId 检索 */
+function logLine(payload: LogPayload): void {
+  console.log(JSON.stringify({ tag: 'analyze', ...payload }));
+}
 
 /**
  * POST /api/analyze
@@ -13,14 +43,24 @@ export const runtime = 'nodejs';
  * - baseRequirement 缺省 / 非法 / 非对象：一律忽略并回退 M1，**不因此返回 4xx/5xx**，
  *   保证旧客户端与刷新页面的场景仍然可用。
  *
- * 快照含健康 / 家庭 / 收入等敏感信息，本路由不打印请求体，也不做任何持久化。
+ * 快照含健康 / 家庭 / 收入等敏感信息，本路由不打印请求体，也不做任何持久化；
+ * 日志只记录阶段耗时、调用次数与错误分类，不记录用户输入内容。
  */
 export async function POST(request: Request): Promise<Response> {
+  const requestId =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(36).slice(2, 10);
+  const startedAt = Date.now();
+
   let body: unknown;
   try {
     body = await request.json();
   } catch {
-    return Response.json({ error: '请求体必须是合法 JSON' }, { status: 400 });
+    return Response.json(
+      { error: '请求体必须是合法 JSON', code: 'invalid_request' },
+      { status: 400 },
+    );
   }
 
   const payload = (body ?? {}) as Record<string, unknown>;
@@ -28,10 +68,16 @@ export async function POST(request: Request): Promise<Response> {
   const clarificationAnswer = payload.clarificationAnswer;
 
   if (typeof input !== 'string' || input.trim() === '') {
-    return Response.json({ error: '缺少或非法 input 字段（需为非空字符串）' }, { status: 400 });
+    return Response.json(
+      { error: '缺少或非法 input 字段（需为非空字符串）', code: 'invalid_request' },
+      { status: 400 },
+    );
   }
   if (clarificationAnswer !== undefined && typeof clarificationAnswer !== 'string') {
-    return Response.json({ error: 'clarificationAnswer 必须是字符串' }, { status: 400 });
+    return Response.json(
+      { error: 'clarificationAnswer 必须是字符串', code: 'invalid_request' },
+      { status: 400 },
+    );
   }
 
   const answer = typeof clarificationAnswer === 'string' ? clarificationAnswer : undefined;
@@ -44,11 +90,76 @@ export async function POST(request: Request): Promise<Response> {
       ? rawSnapshot
       : undefined;
 
+  const stages: WorkflowStageTrace[] = [];
+  let llmCalls = 0;
+
+  // 有快照 = 第二轮（服务端会跳过 M1）；快照非法时 workflow 会回退到 M1，
+  // 此时用第二轮的 210s 预算仍然覆盖 M1 的 180s 上限，不会反而更紧。
+  const budgetMs = baseRequirement ? REQUEST_BUDGET_MS : ROUND1_BUDGET_MS;
+
   try {
-    const result = await runWorkflow(input, answer, {}, { baseRequirement });
-    return Response.json(result);
+    const result = await runWorkflow(input, answer, {}, {
+      baseRequirement,
+      deadline: startedAt + budgetMs,
+      onStage: (trace) => {
+        stages.push(trace);
+        logLine({
+          evt: 'stage',
+          requestId,
+          round: trace.round,
+          stage: trace.stage,
+          ms: trace.durationMs,
+          ok: trace.ok,
+          calls: trace.llmCalls ?? 0,
+          productsPassed: trace.productsPassed,
+          errorKind: trace.errorKind,
+        });
+      },
+      onLlmCall: (record) => {
+        llmCalls += 1;
+        logLine({
+          evt: 'llm',
+          requestId,
+          label: record.label,
+          ms: record.durationMs,
+          ok: record.ok,
+          kind: record.kind,
+          status: record.status,
+          promptTokens: record.usage?.promptTokens,
+          completionTokens: record.usage?.completionTokens,
+        });
+      },
+    });
+
+    logLine({
+      evt: 'done',
+      requestId,
+      round: stages[0]?.round ?? (baseRequirement ? 2 : 1),
+      status: result.status,
+      totalMs: Date.now() - startedAt,
+      llmCalls,
+    });
+
+    return Response.json(result, { headers: { 'x-request-id': requestId } });
   } catch (err) {
-    console.error('[/api/analyze] 处理失败:', err);
-    return Response.json({ error: '内部处理失败' }, { status: 500 });
+    const mapped = toApiError(err);
+    const failedStage = stages[stages.length - 1];
+    logLine({
+      evt: 'fail',
+      requestId,
+      round: failedStage?.round ?? (baseRequirement ? 2 : 1),
+      stage: failedStage?.stage,
+      totalMs: Date.now() - startedAt,
+      llmCalls,
+      code: mapped.code,
+      status: mapped.status,
+      errorKind: failedStage?.errorKind ?? null,
+      // 只记错误类型，不记消息正文：解析类异常的 message 可能带出模型输出片段
+      errorName: err instanceof Error ? err.name : typeof err,
+    });
+    return Response.json(
+      { error: mapped.message, code: mapped.code },
+      { status: mapped.status, headers: { 'x-request-id': requestId } },
+    );
   }
 }

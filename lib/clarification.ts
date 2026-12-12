@@ -4,8 +4,9 @@
  * 职责：用尽可能少的追问，降低会实质影响后续 Gap Engine / Product Matching 的关键不确定性。
  * 不是「信息收集门卫」：即使关键字段最终仍为 null，也允许进入 M3。
  *
- * 确定性部分：decideClarification（判缺什么）+ mergeAnswer（合并回答）。
- * LLM 部分：applyAnswer（提取用户回答 → 合并）。
+ * 确定性部分：decideClarification（判缺什么）+ mergeAnswer（合并回答）+ applyStructuredAnswers（结构化答案写回）。
+ * LLM 部分：applyAnswer（提取用户回答 → 合并）；只有剩余文本里确实存在自由文本时才会调用模型，
+ * 只填写结构化选项（原始文本里只剩「标签：」空壳）时不发起调用。
  *
  * P4-S2：`profile.existingCoverage` 的合并从「整表替换」改为「按条目增量合并」
  * （普通补充只填空字段 / 明确更正才改写被提到的字段），实现见 lib/coverage-merge.ts。
@@ -13,6 +14,8 @@
  */
 
 import { INSURANCE_TYPES } from '@/lib/types';
+import { LlmError } from '@/lib/errors';
+import type { LlmCallObserver } from '@/lib/llm';
 import {
   detectCorrectionUtterance,
   mergeExistingCoverageList,
@@ -24,6 +27,7 @@ import type {
   ExistingCoverage,
   ExtractedField,
   StructuredRequirement,
+  Uncertainty,
   UserIntent,
 } from '@/lib/types';
 
@@ -406,24 +410,155 @@ export function mergeAnswer(
 export interface StructuredAnswerParse {
   /** 确定性写回的结构化字段（无命中则为 null） */
   patch: StructuredRequirement | null;
-  /** 剔除结构化选项后的剩余文本（供 text 类型与自由补充继续走 LLM） */
+  /** 剔除结构化选项后的剩余文本（已规范化，供 text 类型与自由补充继续走 LLM） */
   residualText: string;
+  /**
+   * 规范化后是否仍存在需要模型理解的自由文本。
+   * 只填写结构化选项时该值为 false —— 此时不应再发起一次 M2 模型调用。
+   */
+  hasFreeText: boolean;
 }
 
-/** 单选：从 options 中找第一个在文本中出现的选项（最长优先，避免子串歧义） */
-function matchSingleOption(options: string[], text: string): string | null {
-  const sorted = [...options].sort((a, b) => b.length - a.length);
-  for (const o of sorted) {
-    if (text.includes(o)) return o;
+/**
+ * 字段标签别名。
+ *
+ * 只为「定位『标签：值』」与「清理空标签」服务，不参与问题生成，也不改变任何写回语义。
+ * 前端控件的标签（components/advisor-app.tsx 的 FIELD_LABEL）与 CRITICAL_FIELDS 的标签并非逐字相同，
+ * 这里登记差异项，使前端拼出的答案文本也能被识别为空壳标签。
+ * 未登记的写法一律不猜测性清理（保守策略：宁可多一次模型调用，也不误删用户原话）。
+ */
+const FIELD_LABEL_ALIASES: Record<string, string[]> = {
+  existingCoverage: ['已有保险'],
+  maritalStatus: ['婚姻状态'],
+  childrenCount: ['子女情况', '子女数量'],
+  hasDebt: ['是否有房贷'],
+  lockupTolerance: ['资金锁定期'],
+};
+
+/** 某个字段所有可识别的标签（canonical 优先，其次别名） */
+function fieldLabels(field: string): string[] {
+  const canonical = CRITICAL_FIELDS[field]?.label;
+  const aliases = FIELD_LABEL_ALIASES[field] ?? [];
+  return canonical ? [canonical, ...aliases] : aliases;
+}
+
+/** 全部可识别标签（长标签优先，避免「预算」吃掉「年度保费预算」） */
+const ALL_LABELS: string[] = [
+  ...new Set(
+    [...Object.keys(CRITICAL_FIELDS), ...Object.keys(FIELD_LABEL_ALIASES)].flatMap((f) => fieldLabels(f)),
+  ),
+].sort((a, b) => b.length - a.length);
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 定位本字段「标签：」之后的值区间（半开区间，基于原始文本）。
+ *
+ * 找到标签时只在**本字段自己的值区间**内匹配选项，避免跨字段误命中
+ * （例如「是否有房贷：否」不应写进 hasDependents，「30万」里的 0 不应写进 childrenCount）。
+ * 找不到标签时返回 null，调用方据此**跳过本字段的确定性写回**（不退化到全文匹配）。
+ */
+function locateFieldValue(text: string, field: string): { start: number; end: number } | null {
+  const labels = [...fieldLabels(field)].sort((a, b) => b.length - a.length);
+  for (const label of labels) {
+    const re = new RegExp(`${escapeRegExp(label)}\\s*[:：]\\s*`);
+    const m = re.exec(text);
+    if (!m) continue;
+    const start = m.index + m[0].length;
+    const tail = text.slice(start);
+    const sep = tail.search(/[；;。\n]/);
+    return { start, end: sep === -1 ? text.length : start + sep };
   }
   return null;
 }
 
-/** 从文本中移除首个匹配子串 */
-function removeOnce(text: string, substr: string): string {
-  const idx = text.indexOf(substr);
-  if (idx === -1) return text;
-  return text.slice(0, idx) + text.slice(idx + substr.length);
+/** 纯数字选项（如子女数量的 0 / 1 / 2） */
+function isNumericOption(option: string): boolean {
+  return /^\d+$/.test(option);
+}
+
+/**
+ * 在文本中定位选项的起始下标；数字选项必须独立成词。
+ * 否则 '0' 会命中「30万」这类其它字段数值的一部分，凭空写出「子女数量 0」。
+ */
+function indexOfOption(text: string, option: string): number {
+  if (!isNumericOption(option)) return text.indexOf(option);
+  const m = new RegExp(`(^|[^0-9])${option}(?![0-9])`).exec(text);
+  return m ? m.index + m[1].length : -1;
+}
+
+/** 单选：找出第一个出现的选项（最长优先，避免子串歧义） */
+function matchSingleOption(options: string[], text: string): { value: string; index: number } | null {
+  const sorted = [...options].sort((a, b) => b.length - a.length);
+  for (const o of sorted) {
+    const index = indexOfOption(text, o);
+    if (index >= 0) return { value: o, index };
+  }
+  return null;
+}
+
+/** 一次性移除多个区间（区间基于同一份原始文本，重叠时取并集） */
+function removeSpans(text: string, spans: Array<{ start: number; end: number }>): string {
+  if (spans.length === 0) return text;
+  const sorted = [...spans].sort((a, b) => a.start - b.start);
+  let out = '';
+  let cursor = 0;
+  for (const span of sorted) {
+    if (span.start > cursor) out += text.slice(cursor, span.start);
+    cursor = Math.max(cursor, span.end);
+  }
+  return out + text.slice(cursor);
+}
+
+/**
+ * 去掉「标签：」这种没有值的空壳。
+ *
+ * 结构化选项被确定性消费后，原始答案里往往只剩下标签本身（如「已有保险所属公司：」）。
+ * 标签本身不含任何信息，清掉它不会损失用户原话；未登记的标签不会被清理。
+ */
+function stripEmptyLabelShells(text: string): string {
+  let out = text;
+  for (const label of ALL_LABELS) {
+    const re = new RegExp(`${escapeRegExp(label)}\\s*[:：]\\s*(?=[，,、；;。]|$)`, 'g');
+    out = out.replace(re, '');
+  }
+  return out;
+}
+
+/** 规范化剩余文本：收敛空白、合并重复分隔符、去掉首尾孤立标点 */
+function normalizeResidual(text: string): string {
+  let out = text.replace(/[\s\u3000]+/g, ' ');
+  out = out.replace(/([，,、；;。：:])\1+/g, '$1');
+  out = out.replace(/^[\s，,、；;。：:]+/, '');
+  out = out.replace(/[\s，,、；;。：:]+$/, '');
+  return out.trim();
+}
+
+/** 判空用的标点 / 空白：全部命中即视为「没有信息量」 */
+const NOISE_CHARS = /[\s\u3000，,、；;：:。.！!？?…·—–\-－_~～（）()【】\[\]「」『』《》〈〉“”‘’"'＂＇/／\\|＊*＃#＠@＆&％%＄$＋+＝=]/g;
+
+/** 剩余文本是否还有实际内容（只有空白与标点 → false） */
+function hasMeaningfulText(text: string): boolean {
+  return text.replace(NOISE_CHARS, '').length > 0;
+}
+
+/**
+ * 「跳过类」选项：语义是「我暂时不提供」，等于 UNKNOWN，不是已确认值。
+ *
+ * 取值与前端 `components/advisor-app.tsx` 的 `SKIP_OPTIONS`、以及
+ * `CLARIFICATION_FIELD_META` 里实际出现的选项保持一致 —— 不凭空扩展：
+ * 目前只有 incomeBand / annualPremiumBudget 的「暂不方便提供」，
+ * 以及 existingCoverageCompany / existingCoverageAmount（single_other）的「不清楚」。
+ *
+ * 命中后：文本区间照常计入 consumed（避免残留成自由文本再触发一次无意义的 M2 调用），
+ * 但**不写回**任何字段，字段保持 null（= 未知），不会被伪装成 user_confirmed / high。
+ */
+const UNKNOWN_ANSWER_VALUES = new Set(['暂不方便提供', '不清楚', '暂不确定', '不确定', '说不好']);
+
+function isUnknownAnswerValue(value: string): boolean {
+  return UNKNOWN_ANSWER_VALUES.has(value.trim());
 }
 
 /** 把选中的选项值转换成 canonical 字段值（按字段做类型还原） */
@@ -460,73 +595,92 @@ function writeStructuredValue(
   }
 }
 
-/** 从文本中提取「label：value」形式的 value（供 single_other 的「其他」自由输入确定性写回） */
-function captureLabeledValue(label: string, text: string): { value: string; consumed: string } | null {
-  const re = new RegExp(`${label}[:：]\\s*([^；;，,]+)`);
-  const m = text.match(re);
-  if (!m) return null;
-  const value = m[1].trim();
-  if (!value) return null;
-  return { value, consumed: m[0] };
-}
-
 /**
  * 结构化澄清答案的确定性写回。
  *
  * 对 single / single_other / multi / boolean 的澄清问题，直接从 answerText 匹配已知 options
  * （或 boolean 是/否），写回 canonical 字段（incomeBand → profile.incomeBand 等），不再让 LLM 猜字段。
- * single_other 在未命中具体选项时，按「label：value」捕获「其他」的自由输入。
+ * single_other 在未命中具体选项时，取「label：value」里标签之后的那一段作为「其他」的自由输入。
  * text 类型不做处理，保留在 residualText 中继续走 LLM。
+ *
+ * 值匹配只在**本字段自己的「标签：值」区间**内进行（locateFieldValue），因此
+ * 「是否有房贷：否」不会写进 hasDependents，「30万」里的 0 也不会写进 childrenCount。
+ *
+ * 找不到本字段标签时**不做确定性写回**（不退化到全文匹配）：
+ * 裸值无法确认属于哪个字段，交给 M2 的模型理解；宁可多一次模型调用，也不跨字段写错。
+ *（事故背景：「年度保费预算：2–5万元」曾写出「子女数量 2」，「5–10万元」曾写出收入区间。）
+ *
+ * 消费过程只记录区间、不边删边解析（避免下标漂移），最后一次性剔除并规范化：
+ * 剩下的「标签：」空壳与孤立标点会被清掉，只有确实存在自由文本时 hasFreeText 才为 true。
  */
 export function applyStructuredAnswers(
   questions: ClarificationQuestion[],
   answerText: string,
 ): StructuredAnswerParse {
-  let residual = answerText;
+  const text = answerText ?? '';
   const profile: Record<string, ExtractedField<unknown>> = {};
   const decisionConstraints: Record<string, unknown> = {};
+  /** 已确定性消费的字符区间（基于原始文本） */
+  const consumed: Array<{ start: number; end: number }> = [];
   let wrote = false;
 
   for (const q of questions) {
+    // 字段归属必须可确认：文本里找不到本字段自己的「标签：」时，一律不做确定性写回。
+    // 裸值（如只写「30万」）无法判断属于哪个字段，交给 M2 的模型理解；
+    // 绝不能退化为全文匹配 —— 否则会把别的字段的答案写进本字段
+    //（实测：「年度保费预算：2–5万元」曾写出「子女数量 2」，「5–10万元」曾写出收入区间）。
+    const scope = locateFieldValue(text, q.field);
+    if (!scope) continue;
+    const valueStart = scope.start;
+    const scopeText = text.slice(scope.start, scope.end);
+
     if (q.inputType === 'single' && q.options && q.options.length > 0) {
-      const option = matchSingleOption(q.options, residual);
-      if (option !== null) {
-        residual = removeOnce(residual, option);
-        writeStructuredValue(q.field, option, profile, decisionConstraints);
+      const hit = matchSingleOption(q.options, scopeText);
+      if (hit) {
+        consumed.push({ start: valueStart + hit.index, end: valueStart + hit.index + hit.value.length });
+        // 跳过项（如「暂不方便提供」）= 暂不提供 → 只消费区间，不写回，字段保持未知
+        if (isUnknownAnswerValue(hit.value)) continue;
+        writeStructuredValue(q.field, hit.value, profile, decisionConstraints);
         wrote = true;
       }
     } else if (q.inputType === 'single_other' && q.options && q.options.length > 0) {
-      // 先匹配具体选项（排除「不清楚」）；未命中则按「label：value」捕获「其他」的自由输入。
-      const concreteOptions = q.options.filter((o) => o !== '不清楚');
-      const option = matchSingleOption(concreteOptions, residual);
-      if (option !== null) {
-        residual = removeOnce(residual, option);
-        writeStructuredValue(q.field, option, profile, decisionConstraints);
+      // 先匹配具体选项（排除跳过项）；未命中则取标签后的那一段作为「其他」的自由输入。
+      const concreteOptions = q.options.filter((o) => !isUnknownAnswerValue(o));
+      const hit = matchSingleOption(concreteOptions, scopeText);
+      if (hit) {
+        consumed.push({ start: valueStart + hit.index, end: valueStart + hit.index + hit.value.length });
+        writeStructuredValue(q.field, hit.value, profile, decisionConstraints);
         wrote = true;
       } else {
-        const label = CRITICAL_FIELDS[q.field]?.label;
-        if (label) {
-          const captured = captureLabeledValue(label, residual);
-          if (captured && captured.value !== '不清楚' && captured.value !== '其他') {
-            residual = residual.replace(captured.consumed, '');
-            writeStructuredValue(q.field, captured.value, profile, decisionConstraints);
+        const rawSegment = scopeText.split(/[，,；;]/)[0] ?? '';
+        const captured = rawSegment.trim();
+        if (captured && captured !== '其他') {
+          const offset = scopeText.indexOf(rawSegment);
+          consumed.push({ start: valueStart + offset, end: valueStart + offset + rawSegment.length });
+          // 「不清楚」这类跳过项同样只消费、不写回；正常文本仍按「其他」写回
+          if (!isUnknownAnswerValue(captured)) {
+            writeStructuredValue(q.field, captured, profile, decisionConstraints);
             wrote = true;
           }
         }
       }
     } else if (q.inputType === 'multi' && q.options && q.options.length > 0) {
       const selected = q.options
-        .filter((o) => residual.includes(o))
-        .sort((a, b) => residual.indexOf(a) - residual.indexOf(b));
+        .map((o) => ({ value: o, index: indexOfOption(scopeText, o) }))
+        .filter((x) => x.index >= 0)
+        .sort((a, b) => a.index - b.index);
       if (selected.length > 0) {
-        for (const o of selected) residual = removeOnce(residual, o);
-        writeStructuredValue(q.field, selected, profile, decisionConstraints);
+        for (const s of selected) {
+          consumed.push({ start: valueStart + s.index, end: valueStart + s.index + s.value.length });
+        }
+        writeStructuredValue(q.field, selected.map((s) => s.value), profile, decisionConstraints);
         wrote = true;
       }
     } else if (q.inputType === 'boolean') {
-      const m = residual.match(/(?:：|:)\s*(是|否)/);
+      // 只在「本字段标签：」之后取是/否，避免把别的字段的答案写进本字段
+      const m = scopeText.match(/^(是|否)/);
       if (m) {
-        residual = residual.replace(m[0], '');
+        consumed.push({ start: valueStart, end: valueStart + m[1].length });
         writeStructuredValue(q.field, m[1] === '是', profile, decisionConstraints);
         wrote = true;
       }
@@ -534,7 +688,10 @@ export function applyStructuredAnswers(
     // text：不处理，保留在 residual 中走 LLM
   }
 
-  if (!wrote) return { patch: null, residualText: answerText };
+  const residualText = normalizeResidual(stripEmptyLabelShells(removeSpans(text, consumed)));
+  const hasFreeText = hasMeaningfulText(residualText);
+
+  if (!wrote) return { patch: null, residualText, hasFreeText };
 
   const patch: StructuredRequirement = {
     intent: null,
@@ -546,7 +703,7 @@ export function applyStructuredAnswers(
     providedEvidence: [],
     missingCritical: [],
   };
-  return { patch, residualText: residual };
+  return { patch, residualText, hasFreeText };
 }
 
 /** 澄清阶段的 system prompt */
@@ -573,10 +730,33 @@ const CLARIFICATION_SYSTEM_PROMPT = `你是「AI 保险需求分析与产品决�
     - 家庭成员的保障缺失（如「孩子没有重疾险」）不得写入本人 explicitlyMissingCoverage，写入 extractedSignals（subject: "family"）。
     - 「没有商业医疗险，但有社保」→ 不把「医疗险」写入 explicitlyMissingCoverage（社保仍属医疗保障），可用 note 保留「仅社保」这一事实。`;
 
+/** applyAnswer 的可选调用上下文（只影响超时与观测，不改变合并语义） */
+export interface ApplyAnswerOptions {
+  /** 本次 HTTP 请求的截止时间（epoch ms） */
+  deadline?: number;
+  /** 调用级观测回调（耗时 / 成败 / token） */
+  observer?: LlmCallObserver;
+}
+
+/**
+ * 自由文本没能解析时的「待确认」记录：原话原样留证，明确标注未计入分析。
+ * 只落在 uncertainties（报告「信息不足」区域可见），绝不写进任何结构化字段 ——
+ * 未经模型理解的原话不能当作收入 / 家庭 / 保障等已确认事实。
+ */
+function unparsedAnswerNote(original: string, reason: string): Uncertainty {
+  return {
+    subject: '补充说明',
+    kind: 'uncertain',
+    description: `这段补充说明没能解析（${reason}），未计入本次需求分析。`,
+    evidence: original,
+  };
+}
+
 /** 把用户对澄清问题的回答合并回需求（结构化确定性写回 + text 走 LLM + 确定性合并） */
 export async function applyAnswer(
   requirement: StructuredRequirement,
   answerText: string,
+  options: ApplyAnswerOptions = {},
 ): Promise<StructuredRequirement> {
   const input = (answerText ?? '').trim();
   if (!input) return requirement;
@@ -587,22 +767,56 @@ export async function applyAnswer(
 
   // 结构化字段由 M2 的 questions 确定性写回，避免 LLM 猜字段；text 与自由补充继续走 LLM
   const questions = decideClarification(requirement);
-  const { patch, residualText } = applyStructuredAnswers(questions, input);
+  const { patch, residualText, hasFreeText } = applyStructuredAnswers(questions, input);
 
-  const llmInput = residualText.trim();
+  // 只填了结构化选项（或只剩标签空壳 / 孤立标点）→ 没有需要模型理解的自由文本，
+  // 跳过这次 M2 调用：它只会把「已有保险所属公司：；」这类空文本重新解析一遍，白花一次模型往返。
   let result = requirement;
-  if (llmInput) {
-    // 惰性引入：避免纯函数测试加载本模块时解析 `@/` 路径
-    const { completeText } = await import('@/lib/llm');
-    const { parseExtractionResult } = await import('@/lib/extraction');
+  /** 自由文本没能解析时的待确认信息（保留用户原话，不静默丢弃） */
+  let unparsedAnswer: Uncertainty | null = null;
 
-    const raw = await completeText(CLARIFICATION_SYSTEM_PROMPT, llmInput);
-    const extracted = parseExtractionResult(raw);
-    result = mergeAnswer(requirement, extracted, { coverageMode });
+  if (hasFreeText) {
+    // 惰性引入：避免纯函数测试加载本模块时解析 `@/` 路径
+    const { completeText, LLM_TIMEOUT_MS } = await import('@/lib/llm');
+    const { parseExtractionResult, isUnusableExtraction } = await import('@/lib/extraction');
+
+    try {
+      const raw = await completeText(CLARIFICATION_SYSTEM_PROMPT, residualText, {
+        label: 'm2.merge',
+        // 第二轮要和 M3.5 / M4 分享 210s 预算 → 用 merge 而不是 extract 的 180s
+        timeoutMs: LLM_TIMEOUT_MS.merge,
+        deadline: options.deadline,
+        observer: options.observer,
+      });
+      const extracted = parseExtractionResult(raw);
+      if (isUnusableExtraction(extracted)) {
+        // 上游「成功」但什么都没提取到（空 content / 非法 JSON / 空对象）：
+        // 这不是「用户没提供信息」，原话必须留证，也不能写进任何结构化字段。
+        unparsedAnswer = unparsedAnswerNote(residualText, '模型返回的内容为空或无法解析');
+      } else {
+        result = mergeAnswer(requirement, extracted, { coverageMode });
+      }
+    } catch (err) {
+      // 只降级「模型侧失败」（timeout / network / http / parse）。
+      // config（缺 Key 等部署故障）与任何非 LlmError 异常照旧上抛：
+      // 不能把「服务没配好」伪装成「用户没有提供信息」。
+      if (!(err instanceof LlmError) || err.kind === 'config') throw err;
+      // 自由文本没解析成功：已到手的结构化答案仍然有效（见下方 patch 合并），
+      // 这段原话降级为「待确认」，既不算丢失、也不算已确认。
+      unparsedAnswer = unparsedAnswerNote(
+        residualText,
+        err.kind === 'parse' ? '模型返回的内容为空或无法解析' : '模型调用失败',
+      );
+    }
   }
 
   // 结构化写回后置：覆盖 LLM 对同一字段的猜测，保证 canonical 字段以确定性结果为准。
   // 注意：控件选项本身不含更正语义，但若整句话是更正（如用户点了「平安」并说明「上次说错了」），
   // 该值就是用户对对应字段的明确更新 → 同样按本次模式合并。
-  return patch ? mergeAnswer(result, patch, { coverageMode }) : result;
+  const merged = patch ? mergeAnswer(result, patch, { coverageMode }) : result;
+  if (!unparsedAnswer) return merged;
+
+  // 必须新建对象：patch 为 null 且模型失败时 merged 可能就是入参 requirement，
+  // 就地 push 会污染调用方持有的需求快照。
+  return { ...merged, uncertainties: [...merged.uncertainties, unparsedAnswer] };
 }

@@ -179,9 +179,9 @@ flowchart LR
 ## 8. Testing
 
 - 测试框架：Vitest 3.2.7
-- 测试文件：**19** 个（`lib/*.test.ts`，与实现同目录）
-- 测试用例：**461** 个
-- 结果：**461 passed**
+- 测试文件：**27** 个（`lib/*.test.ts`，与实现同目录）
+- 测试用例：**595** 个
+- 结果：**595 passed**
 - TypeScript 检查：`npx tsc --noEmit` 通过
 - 生产构建：`npm run build` 通过
 
@@ -221,7 +221,7 @@ flowchart LR
 │   ├── coverage-merge.ts         # 已有保障增量合并：补充信息不覆盖既有记录
 │   ├── analyze-payload.ts        # /api/analyze 请求体组装（纯函数，便于测试）
 │   ├── workflow.ts               # M1→M5 编排
-│   └── *.test.ts                 # 19 个测试文件（与实现同目录）
+│   └── *.test.ts                 # 27 个测试文件（与实现同目录）
 ├── package.json
 ├── vitest.config.ts
 └── next.config.ts

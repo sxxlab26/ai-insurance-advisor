@@ -22,6 +22,7 @@
  */
 
 import { GAP_TYPE_LABEL, INSURANCE_TYPE_TO_GAP_TYPE } from '@/lib/gap';
+import { mapWithConcurrency } from '@/lib/concurrency';
 import type {
   Confidence,
   CoverageDetails,
@@ -306,9 +307,19 @@ async function analyzeSingle(
 }
 
 /**
+ * M3.5 已有保障分析的并发上限。
+ * 条目数通常为 1–3 条，取 4 意味着典型场景一次并行完成，同时避免上游限流。
+ */
+export const M35_CONCURRENCY = 4;
+
+/**
  * 研究用户的已有保障（M3.5 主入口，异步因为研究 provider 可能联网）。
  * 输入：M1/M2 合并后的 StructuredRequirement + M3 的 GapAnalysis + 一个研究 provider。
- * 输出：每条已有保障对应一份 ExistingCoverageAnalysis。
+ * 输出：每条已有保障对应一份 ExistingCoverageAnalysis，顺序与 requirement 中的条目顺序一致。
+ *
+ * 为什么可以并发：每条 analyzeSingle 只读取自己那条 entry 与只读的 needs，
+ * 相互之间没有数据依赖、没有共享可变状态（provider 实现需自身无状态竞争），
+ * 因此并发执行不改变任何业务判断，只缩短总耗时。
  */
 export async function analyzeExistingCoverage(
   requirement: StructuredRequirement,
@@ -317,9 +328,7 @@ export async function analyzeExistingCoverage(
 ): Promise<ExistingCoverageAnalysis[]> {
   const entries = readExistingCoverage(requirement);
   const needs = deriveNeeds(gaps);
-  const analyses: ExistingCoverageAnalysis[] = [];
-  for (const entry of entries) {
-    analyses.push(await analyzeSingle(entry, needs, provider));
-  }
-  return analyses;
+  return mapWithConcurrency(entries, M35_CONCURRENCY, (entry) =>
+    analyzeSingle(entry, needs, provider),
+  );
 }

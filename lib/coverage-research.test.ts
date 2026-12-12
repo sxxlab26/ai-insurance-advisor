@@ -7,7 +7,8 @@ import {
   MockCoverageResearchProvider,
   prioritizeSources,
 } from '@/lib/coverage-research';
-import type { CoverageResearchResult } from '@/lib/coverage-research';
+import { M35_CONCURRENCY } from '@/lib/coverage-research';
+import type { CoverageResearchProvider, CoverageResearchResult } from '@/lib/coverage-research';
 import type {
   CoverageSource,
   ExistingCoverage,
@@ -282,5 +283,135 @@ describe('M3.5 —— 边界（不推荐、不补全）', () => {
     expect(d.deductible).toBe('1万'); // 已提供的保留
     expect(d.coverageAmount).toBeUndefined(); // 未知保额不被补全
     expect(d.coverageScope).toBeUndefined(); // 未知保障责任不被补全
+  });
+});
+
+/**
+ * M3.5 —— 已有保障并发分析（P0-2）。
+ * 验证：并行执行、顺序保持、条目之间输入不串用、单条失败不影响其他条目。
+ */
+describe('M3.5 —— 并发分析（顺序 / 隔离 / 降级）', () => {
+  function entry(note: string): ExistingCoverage {
+    return {
+      insuranceType: '医疗险',
+      coverageNature: 'commercial',
+      coverageAmount: null,
+      note,
+    };
+  }
+
+  function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  it('多条已有保障并行分析，结果顺序与输入顺序一致', async () => {
+    const entries = [entry('最慢的'), entry('快的'), entry('中间的')];
+    const delays: Record<string, number> = { 最慢的: 40, 快的: 5, 中间的: 20 };
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    const provider: CoverageResearchProvider = {
+      async research(query) {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await sleep(delays[query.note ?? ''] ?? 5);
+        inFlight -= 1;
+        return completed(medicalDetails({ coverageAmount: `保额-${query.note}` }));
+      },
+    };
+
+    const analyses = await analyzeExistingCoverage(
+      makeRequirement(entries),
+      makeGaps(['medical']),
+      provider,
+    );
+
+    expect(analyses).toHaveLength(3);
+    // 顺序 = 条目顺序，而不是完成先后
+    expect(
+      analyses.map((a) => (a.coverageDetails as MedicalCoverageDetails | null)?.coverageAmount),
+    ).toEqual([
+      '保额-最慢的',
+      '保额-快的',
+      '保额-中间的',
+    ]);
+    // 确实并行（串行时根本不会有并发）
+    expect(maxInFlight).toBeGreaterThan(1);
+  });
+
+  it('并发上限生效：条目多于上限时不会无限制并发', async () => {
+    const entries = Array.from({ length: 9 }, (_, i) => entry(`第${i}条`));
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    const provider: CoverageResearchProvider = {
+      async research() {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await sleep(10);
+        inFlight -= 1;
+        return completed(medicalDetails());
+      },
+    };
+
+    const analyses = await analyzeExistingCoverage(
+      makeRequirement(entries),
+      makeGaps(['medical']),
+      provider,
+    );
+
+    expect(analyses).toHaveLength(9);
+    expect(maxInFlight).toBeLessThanOrEqual(M35_CONCURRENCY);
+    expect(maxInFlight).toBeGreaterThan(1);
+  });
+
+  it('每条分析只拿到自己的输入（并发不串用数据）', async () => {
+    const entries: ExistingCoverage[] = [
+      { ...entry('A公司团险'), company: 'A公司' },
+      { ...entry('B公司团险'), company: 'B公司' },
+    ];
+    const seen: Array<string | null | undefined> = [];
+
+    const provider: CoverageResearchProvider = {
+      async research(query) {
+        await sleep(query.company === 'A公司' ? 20 : 5);
+        seen.push(`${query.company}/${query.note}`);
+        return completed(medicalDetails());
+      },
+    };
+
+    const analyses = await analyzeExistingCoverage(
+      makeRequirement(entries),
+      makeGaps(['medical']),
+      provider,
+    );
+
+    expect(seen.sort()).toEqual(['A公司/A公司团险', 'B公司/B公司团险']);
+    expect(analyses.map((a) => a.productIdentity.company)).toEqual(['A公司', 'B公司']);
+  });
+
+  it('单条资料不可用不影响其他条目（保持原有降级语义）', async () => {
+    const entries = [entry('可获取'), entry('查不到')];
+
+    const provider: CoverageResearchProvider = {
+      async research(query) {
+        await sleep(5);
+        if (query.note === '查不到') {
+          return { status: 'unavailable' as const, coverageDetails: null, sources: [] };
+        }
+        return completed(medicalDetails({ coverageAmount: '200万' }));
+      },
+    };
+
+    const analyses = await analyzeExistingCoverage(
+      makeRequirement(entries),
+      makeGaps(['medical']),
+      provider,
+    );
+
+    expect(analyses[0].researchStatus).toBe('completed');
+    expect(analyses[0].matchedNeeds).toContain('medical');
+    expect(analyses[1].researchStatus).toBe('unavailable');
+    expect(analyses[1].confidence).toBe('low');
   });
 });

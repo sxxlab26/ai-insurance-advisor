@@ -28,6 +28,8 @@ import type {
   UserPreferences,
 } from '@/lib/types';
 import { resolveSignalSubject } from '@/lib/signal-subject';
+import type { LlmCallObserver } from '@/lib/llm';
+import { LlmError } from '@/lib/errors';
 
 // ─────────────────────────────────────────────────────────────
 // 常量
@@ -469,6 +471,12 @@ function asCoverageItem(raw: unknown): ExistingCoverage | null {
 /**
  * 归一化 profile.existingCoverage：接受「包裹对象 {value:[...]}」或「裸数组 [...]」两种形式，
  * 逐项归一化为合法 ExistingCoverage，丢弃无信息项。
+ *
+ * 空结果（`[]`，或所有条目都无信息被丢弃）返回 undefined —— 即「字段缺省」= UNKNOWN。
+ * 原因：`existingCoverage` 记录的是【已确认存在的保障】，它无法表达「确认没有任何保障」。
+ * 保留空数组会让下游把它读成「用户明确没有保障」（EXPLICITLY_MISSING），
+ * 而 M1 没提取到保障通常只是「没提到」或「漏提」，与「未提及 ≠ 没有」的原则直接冲突。
+ * 明确缺失只能由 profile.explicitlyMissingCoverage（有否定证据）表达，两者不可互相顶替。
  */
 function normalizeExistingCoverage(raw: unknown): ExtractedField<ExistingCoverage[]> | undefined {
   let value: unknown = raw;
@@ -490,6 +498,8 @@ function normalizeExistingCoverage(raw: unknown): ExtractedField<ExistingCoverag
     const item = asCoverageItem(entry);
     if (item) items.push(item);
   }
+  // 没有任何一条可确认的保障 → 视为未提及（字段缺省），而不是「明确没有保障」。
+  if (items.length === 0) return undefined;
 
   const result: ExtractedField<ExistingCoverage[]> = {
     value: items,
@@ -866,6 +876,48 @@ export function parseExtractionResult(raw: string): RequirementExtractionOutput 
 }
 
 /**
+ * 判定一次提取结果是否「什么都没拿到」。
+ *
+ * 只有九类内容全为空时才为 true，因此不会把「模型只说了半句话」的合法响应当成失败。
+ * `requirement_extraction` 是解析兜底自己塞进去的内部待确认信号，不代表模型给出了内容，
+ * 判定时排除，避免把 parseExtractionResult 的兜底结果误认为「有效提取」。
+ */
+export function isUnusableExtraction(out: RequirementExtractionOutput): boolean {
+  const modelUncertainties = out.uncertainties.filter((u) => u.subject !== 'requirement_extraction');
+  return (
+    out.intent === null &&
+    Object.keys(out.profile).length === 0 &&
+    (out.purchaseGoal === undefined || out.purchaseGoal === null || out.purchaseGoal.value === null) &&
+    Object.keys(out.decisionConstraints).length === 0 &&
+    Object.keys(out.userPreferences).length === 0 &&
+    out.extractedSignals.length === 0 &&
+    modelUncertainties.length === 0 &&
+    out.providedEvidence.length === 0 &&
+    out.missingCritical.length === 0
+  );
+}
+
+/**
+ * M1 专用严格解析：拿不到有效提取结果时抛 LlmError('parse')。
+ *
+ * 与 `parseExtractionResult` 的宽松兜底刻意分开：
+ * - M1 是「需求识别的唯一来源」，兜底成 emptyOutput 会让前端把一次模型失败
+ *   当成正常结果展示成澄清页（8 个空白问题），用户既看不到失败也不会重试；
+ * - M2 的自由文本合并有独立的降级路径，需要保留宽松语义，故不改其全局行为。
+ */
+export function parseRequirementExtraction(raw: string): RequirementExtractionOutput {
+  const obj = extractJsonObject(raw);
+  if (!obj) {
+    throw new LlmError('parse', 'M1 输出无法解析为 JSON 对象');
+  }
+  const out = normalizeOutput(obj);
+  if (isUnusableExtraction(out)) {
+    throw new LlmError('parse', 'M1 输出没有任何可用字段');
+  }
+  return out;
+}
+
+/**
  * 把「已经是 StructuredRequirement 形状」的对象按 M1 的归一化规则重新规范化。
  *
  * 用途：需求快照（baseRequirement）复用本模块的字段级归一化，避免为快照另写一套校验。
@@ -896,13 +948,30 @@ export function normalizeStructuredRequirement(
 // ─────────────────────────────────────────────────────────────
 // 主流程
 // ─────────────────────────────────────────────────────────────
-export async function extractRequirement(userInput: string): Promise<RequirementExtractionOutput> {
+export interface ExtractRequirementOptions {
+  /** 本次 HTTP 请求的截止时间（epoch ms）；用于整体预算收敛 */
+  deadline?: number;
+  /** 调用级观测回调（耗时 / 成败 / token 用量） */
+  observer?: LlmCallObserver;
+}
+
+export async function extractRequirement(
+  userInput: string,
+  options: ExtractRequirementOptions = {},
+): Promise<RequirementExtractionOutput> {
   const input = (userInput ?? '').trim();
   if (!input) {
     return emptyOutput('用户输入为空');
   }
   // 惰性引入 LLM 传输层：避免纯函数测试加载本模块时解析 `@/` 路径
-  const { completeText } = await import('@/lib/llm');
-  const raw = await completeText(SYSTEM_PROMPT, input);
-  return applyCoverageGapCheckOverride(parseExtractionResult(raw), input);
+  const { completeText, LLM_TIMEOUT_MS } = await import('@/lib/llm');
+  const raw = await completeText(SYSTEM_PROMPT, input, {
+    label: 'm1.extract',
+    timeoutMs: LLM_TIMEOUT_MS.extract,
+    deadline: options.deadline,
+    observer: options.observer,
+  });
+  // 严格解析：模型没给出可用内容时必须抛错（→ 502 upstream_invalid_output + 可重试），
+  // 不能静默兜底成「空需求」让前端展示一个看不出问题的澄清页。
+  return applyCoverageGapCheckOverride(parseRequirementExtraction(raw), input);
 }

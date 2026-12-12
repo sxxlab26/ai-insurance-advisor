@@ -312,12 +312,15 @@ function coverageInfo(
     }
   }
 
-  // 2. 已有保障：沿用原语义（空数组 = 明确无任何保障；含该险种 = present；否则 unknown）
+  // 2. 已有保障：只有「含该险种的条目」才算 present；其余一律 unknown。
+  //
+  // 空数组 / null / 缺省都不是「明确没有」——`existingCoverage` 只记录已确认存在的保障，
+  // 它没有能力表达「确认没有任何保障」（那是 explicitlyMissingCoverage 的职责）。
+  // 因此这里不再把 [] 判为 absent：即使上游没有走归一化，也不会凭空产生 EXPLICITLY_MISSING。
   const field = requirement.profile.existingCoverage;
   const list = field?.value;
   const evidence = field?.evidence;
-  if (!Array.isArray(list)) return { state: 'unknown', evidence }; // null / 缺省 → 未知
-  if (list.length === 0) return { state: 'absent', evidence }; // 用户明确表示没有保障 → 明确缺失
+  if (!Array.isArray(list) || list.length === 0) return { state: 'unknown', evidence }; // 未提及 ≠ 没有
   const present = list.some(
     (item) => item.insuranceType !== null && INSURANCE_TYPE_TO_GAP_TYPE[item.insuranceType] === gapType,
   );

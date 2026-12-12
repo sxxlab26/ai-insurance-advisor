@@ -304,6 +304,48 @@ describe('applyStructuredAnswers —— 结构化澄清答案确定性写回（P
     expect(residualText).not.toContain('20–30万元');
     expect(residualText).toContain('其他情况/补充说明：我在互联网公司工作');
   });
+
+  // ── P2-2：跳过项（「暂不方便提供」/「不清楚」）保持 UNKNOWN，不写成 user_confirmed ──
+
+  it('收入区间选「暂不方便提供」→ 不写回任何字段，且无残留自由文本', () => {
+    const parsed = applyStructuredAnswers([q('incomeBand', 'single', incomeOptions)], '收入区间：暂不方便提供');
+    expect(parsed.patch).toBeNull();
+    expect(parsed.residualText).toBe('');
+    expect(parsed.hasFreeText).toBe(false);
+  });
+
+  it('年度保费预算选「暂不方便提供」→ 不写回，同轮的正常值仍然写回', () => {
+    const parsed = applyStructuredAnswers(
+      [q('incomeBand', 'single', incomeOptions), q('annualPremiumBudget', 'single', budgetOptions)],
+      '收入区间：20–30万元；年度保费预算：暂不方便提供',
+    );
+    expect(parsed.patch?.profile.incomeBand?.value).toBe('20–30万元');
+    expect(parsed.patch?.profile.incomeBand?.source).toBe('user_confirmed');
+    // 跳过项不得伪装成高置信确认值
+    expect(parsed.patch?.profile.annualPremiumBudget).toBeUndefined();
+    expect(parsed.hasFreeText).toBe(false);
+  });
+
+  it('single_other 的「不清楚」→ 不写回，也不残留成自由文本（顺带消掉无效 M2 调用）', () => {
+    const amountOptions = ['50万以下', '50–100万', '100–200万', '200万以上', '不清楚'];
+    const parsed = applyStructuredAnswers(
+      [q('existingCoverageAmount', 'single_other', amountOptions)],
+      '已有保险大致保额：不清楚',
+    );
+    expect(parsed.patch).toBeNull();
+    expect(parsed.residualText).toBe('');
+    expect(parsed.hasFreeText).toBe(false);
+  });
+
+  it('跳过项不影响同一答案里的 boolean「否」与正常值写回', () => {
+    const parsed = applyStructuredAnswers(
+      [q('incomeBand', 'single', incomeOptions), q('hasDebt', 'boolean')],
+      '收入区间：暂不方便提供；是否有房贷：否',
+    );
+    expect(parsed.patch?.profile.incomeBand).toBeUndefined();
+    expect(parsed.patch?.profile.hasDebt?.value).toBe(false);
+    expect(parsed.patch?.profile.hasDebt?.source).toBe('user_confirmed');
+  });
 });
 
 describe('mergeAnswer —— 合并澄清回答', () => {
@@ -602,5 +644,171 @@ describe('mergeAnswer —— 已有保障公司/保额回填', () => {
     const merged = mergeAnswer(req, makeRequirement({ profile: { age: field(24) } }));
     expect(merged.profile.existingCoverage?.value?.[0].company).toBeUndefined();
     expect(merged.profile.existingCoverage?.value?.[0].coverageAmount).toBeNull();
+  });
+});
+
+/**
+ * 第二轮性能优化：M2 无效调用 —— 残余文本判定。
+ *
+ * 背景：前端把结构化答案拼成「标签：值；标签：值」，确定性解析消费掉「值」之后，
+ * 原始文本里只剩「标签：」空壳（例如「已有保险所属公司：；」），却仍被当成自由文本，
+ * 触发一次 17～20 秒、不产出任何新信息的 M2 模型调用。
+ */
+describe('applyStructuredAnswers —— 残余文本判定（M2 无效调用回归）', () => {
+  /** 与生产一致的追问集合：coverage_gap_check 且有 1 条商业已有保障（会追问公司 / 保额） */
+  function coverageAuditQuestions(): ClarificationQuestion[] {
+    const req = makeRequirement({
+      intent: { kind: 'coverage_gap_check' },
+      profile: {
+        existingCoverage: field<ExistingCoverage[]>([
+          { insuranceType: '医疗险', coverageNature: 'commercial', coverageAmount: null },
+        ]),
+      },
+    });
+    return decideClarification(req, [], 99);
+  }
+
+  it('只填结构化选项 → 残余文本为空，hasFreeText 为 false', () => {
+    const parsed = applyStructuredAnswers(
+      coverageAuditQuestions(),
+      '已有保险所属公司：平安；已有保险大致保额：30万',
+    );
+    expect(parsed.patch?.profile.existingCoverageCompany?.value).toBe('平安');
+    expect(parsed.patch?.profile.existingCoverageAmount?.value).toBe('30万');
+    expect(parsed.residualText).toBe('');
+    expect(parsed.hasFreeText).toBe(false);
+  });
+
+  it('结构化答案后残留空标签与标点 → 仍然 hasFreeText 为 false', () => {
+    const parsed = applyStructuredAnswers(
+      coverageAuditQuestions(),
+      '已有保险所属公司：平安；已有保险大致保额：；',
+    );
+    expect(parsed.residualText).toBe('');
+    expect(parsed.hasFreeText).toBe(false);
+  });
+
+  it('结构化答案 + 真正的自由文本 → hasFreeText 为 true，且自由文本原样保留', () => {
+    const parsed = applyStructuredAnswers(
+      coverageAuditQuestions(),
+      '已有保险所属公司：平安；已有保险大致保额：30万；其他情况/补充说明：我想给孩子也看看',
+    );
+    expect(parsed.hasFreeText).toBe(true);
+    expect(parsed.residualText).toContain('其他情况/补充说明：我想给孩子也看看');
+    expect(parsed.residualText).not.toContain('已有保险所属公司');
+  });
+
+  it('只有自由文本 → 残余文本不变，hasFreeText 为 true', () => {
+    const text = '我今年35岁，在互联网公司工作，想给全家看看保障';
+    const parsed = applyStructuredAnswers(coverageAuditQuestions(), text);
+    expect(parsed.patch).toBeNull();
+    expect(parsed.residualText).toBe(text);
+    expect(parsed.hasFreeText).toBe(true);
+  });
+
+  it('空白或无意义标点 → hasFreeText 为 false', () => {
+    for (const text of ['   ', '；。，', '、、；', '：：', '。。']) {
+      const parsed = applyStructuredAnswers(coverageAuditQuestions(), text);
+      expect(parsed.patch).toBeNull();
+      expect(parsed.hasFreeText).toBe(false);
+    }
+  });
+
+  it('无法判定是否有意义的文本不被删除（保守策略）', () => {
+    // 未登记的标签形态 / 口语化补充说明都不属于「已知空标签」，必须原样保留
+    const text = '我想先了解一下：大概年底再说；还有点犹豫';
+    const parsed = applyStructuredAnswers(coverageAuditQuestions(), text);
+    expect(parsed.hasFreeText).toBe(true);
+    expect(parsed.residualText).toBe(text);
+  });
+
+  it('答案文本中的结构化值不会被别的字段误消费（数字选项需独立成词）', () => {
+    // 「30万」里的 0 曾经被 childrenCount 的选项 '0' 命中，凭空写出「子女数量 0」，并把保额截成 3万
+    const parsed = applyStructuredAnswers(coverageAuditQuestions(), '已有保险大致保额：30万');
+    expect(parsed.patch?.profile.existingCoverageAmount?.value).toBe('30万');
+    expect(parsed.patch?.profile.childrenCount).toBeUndefined();
+  });
+
+  it('boolean 答案只写回自己字段（不把「是否有房贷：否」写进 hasDependents）', () => {
+    const parsed = applyStructuredAnswers(coverageAuditQuestions(), '是否有房贷：否');
+    expect(parsed.patch?.profile.hasDebt?.value).toBe(false);
+    expect(parsed.patch?.profile.hasDependents).toBeUndefined();
+  });
+});
+
+/**
+ * P1-1 —— 跨字段误写回归（最终验收报告）。
+ *
+ * 背景：`applyStructuredAnswers` 在「本字段没有标签」时曾退化为全文匹配，
+ * 没被回答的字段于是会在**别的字段的答案值**里找自己的选项：
+ * 「年度保费预算：2–5万元」被写成「子女数量 2」，「5–10万元」被写成收入区间。
+ *
+ * 现在的规则：字段归属无法确认（找不到本字段标签）→ 不做确定性写回，交给 M2。
+ */
+describe('applyStructuredAnswers —— 字段归属不可确认时不做确定性写回（P1-1）', () => {
+  /** 与生产一致的追问集合（coverage_gap_check + 1 条商业已有保障） */
+  function auditQuestions(): ClarificationQuestion[] {
+    const req = makeRequirement({
+      intent: { kind: 'coverage_gap_check' },
+      profile: {
+        existingCoverage: field<ExistingCoverage[]>([
+          { insuranceType: '医疗险', coverageNature: 'commercial', coverageAmount: null },
+        ]),
+      },
+    });
+    return decideClarification(req, [], 99);
+  }
+
+  it('用例 1：预算 2–5万元 不会被写进子女数量', () => {
+    const parsed = applyStructuredAnswers(auditQuestions(), '年度保费预算：2–5万元');
+    expect(parsed.patch?.profile.annualPremiumBudget?.value).toBe('2–5万元');
+    // 关键断言：子女数量既没有被写值，也没有被打上 user_confirmed / high
+    expect(parsed.patch?.profile.childrenCount).toBeUndefined();
+  });
+
+  it('用例 2：预算 5–10万元 不会被写进收入区间', () => {
+    const parsed = applyStructuredAnswers(auditQuestions(), '年度保费预算：5–10万元');
+    expect(parsed.patch?.profile.annualPremiumBudget?.value).toBe('5–10万元');
+    expect(parsed.patch?.profile.incomeBand).toBeUndefined();
+  });
+
+  it('用例 3：带标签的子女数量仍能正常写回，且不影响其他字段', () => {
+    const parsed = applyStructuredAnswers(auditQuestions(), '子女数量：2');
+    expect(parsed.patch?.profile.childrenCount?.value).toBe(2);
+    expect(parsed.patch?.profile.childrenCount?.source).toBe('user_confirmed');
+    expect(parsed.patch?.profile.incomeBand).toBeUndefined();
+    expect(parsed.patch?.profile.annualPremiumBudget).toBeUndefined();
+  });
+
+  it('用例 4：带标签的收入区间仍能正常写回，且不影响其他字段', () => {
+    const parsed = applyStructuredAnswers(auditQuestions(), '收入区间：5–10万元');
+    expect(parsed.patch?.profile.incomeBand?.value).toBe('5–10万元');
+    expect(parsed.patch?.profile.annualPremiumBudget).toBeUndefined();
+    expect(parsed.patch?.profile.childrenCount).toBeUndefined();
+  });
+
+  it('用例 5：结构化答案 + 自由文本 —— 三个字段各自写对，自由文本完整保留', () => {
+    const parsed = applyStructuredAnswers(
+      auditQuestions(),
+      '收入区间：10–20万元；年度保费预算：2–5万元；子女数量：2；其他情况/补充说明：我想给孩子也看看',
+    );
+    // 三个字段都写回自己的值（互不串写）
+    expect(parsed.patch?.profile.incomeBand?.value).toBe('10–20万元');
+    expect(parsed.patch?.profile.annualPremiumBudget?.value).toBe('2–5万元');
+    expect(parsed.patch?.profile.childrenCount?.value).toBe(2);
+    // 自由文本完整保留、结构化值已从残余文本剔除
+    expect(parsed.residualText).toContain('其他情况/补充说明：我想给孩子也看看');
+    expect(parsed.residualText).not.toContain('2–5万元');
+    expect(parsed.residualText).not.toContain('10–20万元');
+    // 门禁：有真自由文本 → 仍需调用 M2
+    expect(parsed.hasFreeText).toBe(true);
+  });
+
+  it('裸值（无任何标签）不做确定性写回，整段交给模型', () => {
+    const text = '2–5万元';
+    const parsed = applyStructuredAnswers(auditQuestions(), text);
+    expect(parsed.patch).toBeNull();
+    expect(parsed.residualText).toBe(text);
+    expect(parsed.hasFreeText).toBe(true);
   });
 });

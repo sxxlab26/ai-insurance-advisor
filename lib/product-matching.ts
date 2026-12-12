@@ -19,6 +19,7 @@
  */
 
 import { INSURANCE_TYPE_TO_GAP_TYPE } from '@/lib/gap';
+import { mapWithConcurrency } from '@/lib/concurrency';
 import type {
   CoverageGap,
   ExistingCoverageAnalysis,
@@ -243,10 +244,19 @@ export class MockProductSemanticMatchingProvider implements ProductSemanticMatch
 // ─────────────────────────────────────────────────────────────
 
 /**
+ * M4 语义匹配的并发上限。
+ * 取 4：产品库每个保障领域约 3 个产品，典型场景一轮内即可完成；
+ * 同时限制同时在飞的请求数，避免上游限流（429）。
+ */
+export const M4_CONCURRENCY = 4;
+
+/**
  * M4 主入口：匹配用户剩余保障需求对应的候选产品。
- * 流程：剩余需求 → 硬过滤 → candidates → 语义匹配 → ProductMatch[]。
+ * 流程：剩余需求 → 硬过滤 → candidates → 语义匹配（受控并发）→ ProductMatch[]。
  * 同时返回被硬过滤淘汰的产品（filteredOutProducts），供 M5 解释「为什么没推荐」。
  * 只读入参，不修改 requirement / gaps / existingCoverage / products。
+ *
+ * 顺序保证：matches 按产品目录原始顺序排列（按下标回填，与并发完成先后无关）。
  */
 export async function matchProducts(
   requirement: StructuredRequirement,
@@ -257,8 +267,15 @@ export async function matchProducts(
 ): Promise<ProductMatchingResult> {
   const coverageAudit = requirement.intent?.kind === 'coverage_gap_check';
   const remainingNeeds = computeRemainingNeeds(gaps, existingCoverage, coverageAudit);
-  const matches: ProductMatch[] = [];
   const filteredOutProducts: FilteredOutProduct[] = [];
+
+  // 1. 硬过滤：纯确定性，同步执行，保持产品目录顺序
+  const candidates: Array<{
+    product: Product;
+    hardFilter: HardFilterResult;
+    gapType: GapType;
+    relevantGaps: CoverageGap[];
+  }> = [];
 
   for (const product of products) {
     const hardFilter = hardFilterProduct(product, requirement, remainingNeeds);
@@ -270,34 +287,60 @@ export async function matchProducts(
       });
       continue;
     }
-
     const gapType = INSURANCE_TYPE_TO_GAP_TYPE[product.insuranceType];
-    const relevantGaps = gaps.gaps.filter((g) => g.type === gapType);
-
-    const semantic = await provider.match({
-      requirement,
-      relevantGaps,
-      existingCoverageAnalyses: existingCoverage,
+    candidates.push({
       product,
       hardFilter,
+      gapType,
+      relevantGaps: gaps.gaps.filter((g) => g.type === gapType),
     });
+  }
 
-    const unknownAreas = [...hardFilter.unknownAreas, ...semantic.unknownAreas];
-    const needState = remainingNeeds.get(gapType);
+  // 2. 语义匹配：只对通过硬过滤的产品调用模型，受控并发
+  const semantics = await mapWithConcurrency(
+    candidates,
+    M4_CONCURRENCY,
+    async (candidate): Promise<ProductSemanticMatchingResult> => {
+      try {
+        return await provider.match({
+          requirement,
+          relevantGaps: candidate.relevantGaps,
+          existingCoverageAnalyses: existingCoverage,
+          product: candidate.product,
+          hardFilter: candidate.hardFilter,
+        });
+      } catch {
+        // 单个产品调用失败不中断其他产品：沿用既有 uncertain 降级语义
+        return {
+          matchStatus: 'uncertain',
+          matchedNeeds: [],
+          unmatchedNeeds: [],
+          evidence: [],
+          unknownAreas: ['语义匹配调用失败，无法判断'],
+        };
+      }
+    },
+  );
+
+  // 3. 按原始顺序装配结果
+  const matches: ProductMatch[] = candidates.map((candidate, index) => {
+    const semantic = semantics[index];
+    const unknownAreas = [...candidate.hardFilter.unknownAreas, ...semantic.unknownAreas];
+    const needState = remainingNeeds.get(candidate.gapType);
     if (needState && needState.uncertainty === 'unknown') {
       unknownAreas.push('该保障需求本身存在不确定性（Gap 状态未确认为 confirmed）');
     }
 
-    matches.push({
-      productId: product.id,
+    return {
+      productId: candidate.product.id,
       matchStatus: semantic.matchStatus,
       matchedNeeds: semantic.matchedNeeds,
       unmatchedNeeds: semantic.unmatchedNeeds,
-      constraints: [...hardFilter.constraints],
-      evidence: [...hardFilter.evidence, ...semantic.evidence],
+      constraints: [...candidate.hardFilter.constraints],
+      evidence: [...candidate.hardFilter.evidence, ...semantic.evidence],
       unknownAreas,
-    });
-  }
+    };
+  });
 
   return { matches, filteredOutProducts };
 }
