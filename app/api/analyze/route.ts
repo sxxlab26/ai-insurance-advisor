@@ -1,5 +1,7 @@
-import { runWorkflow, type WorkflowStageTrace } from '@/lib/workflow';
-import { toApiError } from '@/lib/errors';
+import { runWorkflow, type WorkflowResult, type WorkflowStageTrace } from '@/lib/workflow';
+import { toApiError, type ApiErrorPayload } from '@/lib/errors';
+import type { LlmCallRecord } from '@/lib/llm';
+import { acceptsNdjson, createAnalyzeStreamResponse } from '@/lib/analyze-stream';
 
 /** 服务端 Node.js 运行时（依赖 process.env.XINYUN_API_KEY，不暴露给客户端） */
 export const runtime = 'nodejs';
@@ -33,6 +35,113 @@ function logLine(payload: LogPayload): void {
   console.log(JSON.stringify({ tag: 'analyze', ...payload }));
 }
 
+/** 观测钩子：JSON 路径不传（零开销），NDJSON 路径用于转成流事件 */
+interface ExecutionHooks {
+  stage?: (trace: WorkflowStageTrace) => void;
+  llm?: (record: LlmCallRecord) => void;
+}
+
+/** 业务执行结果：两条路径共用同一份执行与日志实现，只是出口不同 */
+type ExecutionOutcome =
+  | { ok: true; result: WorkflowResult }
+  | { ok: false; mapped: ApiErrorPayload };
+
+/**
+ * 执行一次分析，并写 `stage` / `llm` / `done` / `fail` 结构化日志。
+ *
+ * 这是**唯一**的执行入口：JSON 与 NDJSON 两条路径都经由它，
+ * 保证业务结果、轮次判定、日志字段在两种传输下完全一致。
+ * 业务异常在此统一映射为 ApiErrorPayload，不向调用方抛出。
+ */
+async function executeAnalyze(params: {
+  requestId: string;
+  startedAt: number;
+  budgetMs: number;
+  input: string;
+  answer?: string;
+  baseRequirement?: unknown;
+  hooks?: ExecutionHooks;
+}): Promise<ExecutionOutcome> {
+  const { requestId, startedAt, budgetMs, input, answer, baseRequirement, hooks } = params;
+  const stages: WorkflowStageTrace[] = [];
+  let llmCalls = 0;
+
+  try {
+    const result = await runWorkflow(input, answer, {}, {
+      baseRequirement,
+      deadline: startedAt + budgetMs,
+      onStage: (trace) => {
+        stages.push(trace);
+        logLine({
+          evt: 'stage',
+          requestId,
+          round: trace.round,
+          stage: trace.stage,
+          ms: trace.durationMs,
+          ok: trace.ok,
+          calls: trace.llmCalls ?? 0,
+          productsPassed: trace.productsPassed,
+          errorKind: trace.errorKind,
+        });
+        // 写流失败绝不影响业务：NdjsonChannel 内部吞异常，这里再兜一层，
+        // 避免 hook 异常穿过 workflow 的 emit 影响主流程。
+        try {
+          hooks?.stage?.(trace);
+        } catch {
+          /* 事件写入失败忽略，不改变分析结果 */
+        }
+      },
+      onLlmCall: (record) => {
+        llmCalls += 1;
+        logLine({
+          evt: 'llm',
+          requestId,
+          label: record.label,
+          ms: record.durationMs,
+          ok: record.ok,
+          kind: record.kind,
+          status: record.status,
+          promptTokens: record.usage?.promptTokens,
+          completionTokens: record.usage?.completionTokens,
+        });
+        try {
+          hooks?.llm?.(record);
+        } catch {
+          /* 同上 */
+        }
+      },
+    });
+
+    logLine({
+      evt: 'done',
+      requestId,
+      round: stages[0]?.round ?? (baseRequirement ? 2 : 1),
+      status: result.status,
+      totalMs: Date.now() - startedAt,
+      llmCalls,
+    });
+
+    return { ok: true, result };
+  } catch (err) {
+    const mapped = toApiError(err);
+    const failedStage = stages[stages.length - 1];
+    logLine({
+      evt: 'fail',
+      requestId,
+      round: failedStage?.round ?? (baseRequirement ? 2 : 1),
+      stage: failedStage?.stage,
+      totalMs: Date.now() - startedAt,
+      llmCalls,
+      code: mapped.code,
+      status: mapped.status,
+      errorKind: failedStage?.errorKind ?? null,
+      // 只记错误类型，不记消息正文：解析类异常的 message 可能带出模型输出片段
+      errorName: err instanceof Error ? err.name : typeof err,
+    });
+    return { ok: false, mapped };
+  }
+}
+
 /**
  * POST /api/analyze
  * body: { input: string, clarificationAnswer?: string, baseRequirement?: StructuredRequirement }
@@ -43,8 +152,17 @@ function logLine(payload: LogPayload): void {
  * - baseRequirement 缺省 / 非法 / 非对象：一律忽略并回退 M1，**不因此返回 4xx/5xx**，
  *   保证旧客户端与刷新页面的场景仍然可用。
  *
+ * 传输方式（按 `Accept` 协商，默认不变）：
+ * - 不带 `Accept: application/x-ndjson`：沿用原有一次性 JSON 响应，
+ *   状态码、错误结构、`x-request-id`、日志完全不变；
+ * - 带该头：返回 NDJSON 流（started / heartbeat / stage / progress / result / error）。
+ *   业务逻辑仍是同一份 executeAnalyze，`result` 事件里承载**原始** WorkflowResult。
+ *
+ * 请求体校验失败发生在流建立之前，因此仍返回 4xx JSON（不做「200 + error 事件」，
+ * 避免把调用方参数错误降级成成功的 HTTP 语义）。
+ *
  * 快照含健康 / 家庭 / 收入等敏感信息，本路由不打印请求体，也不做任何持久化；
- * 日志只记录阶段耗时、调用次数与错误分类，不记录用户输入内容。
+ * 日志与流事件只记录阶段耗时、调用次数与错误分类，不记录用户输入内容。
  */
 export async function POST(request: Request): Promise<Response> {
   const requestId =
@@ -90,76 +208,39 @@ export async function POST(request: Request): Promise<Response> {
       ? rawSnapshot
       : undefined;
 
-  const stages: WorkflowStageTrace[] = [];
-  let llmCalls = 0;
-
   // 有快照 = 第二轮（服务端会跳过 M1）；快照非法时 workflow 会回退到 M1，
   // 此时用第二轮的 210s 预算仍然覆盖 M1 的 180s 上限，不会反而更紧。
   const budgetMs = baseRequirement ? REQUEST_BUDGET_MS : ROUND1_BUDGET_MS;
+  const base = { requestId, startedAt, budgetMs, input, answer, baseRequirement };
 
-  try {
-    const result = await runWorkflow(input, answer, {}, {
-      baseRequirement,
-      deadline: startedAt + budgetMs,
-      onStage: (trace) => {
-        stages.push(trace);
-        logLine({
-          evt: 'stage',
-          requestId,
-          round: trace.round,
-          stage: trace.stage,
-          ms: trace.durationMs,
-          ok: trace.ok,
-          calls: trace.llmCalls ?? 0,
-          productsPassed: trace.productsPassed,
-          errorKind: trace.errorKind,
-        });
-      },
-      onLlmCall: (record) => {
-        llmCalls += 1;
-        logLine({
-          evt: 'llm',
-          requestId,
-          label: record.label,
-          ms: record.durationMs,
-          ok: record.ok,
-          kind: record.kind,
-          status: record.status,
-          promptTokens: record.usage?.promptTokens,
-          completionTokens: record.usage?.completionTokens,
-        });
+  // ── NDJSON 流式路径（显式协商才走） ───────────────────────────────
+  if (acceptsNdjson(request)) {
+    return createAnalyzeStreamResponse({
+      requestId,
+      round: baseRequirement ? 2 : 1,
+      budgetMs,
+      startedAt,
+      run: async (hooks) => {
+        const outcome = await executeAnalyze({ ...base, hooks });
+        return outcome.ok
+          ? { ok: true, result: outcome.result }
+          : {
+              ok: false,
+              code: outcome.mapped.code,
+              message: outcome.mapped.message,
+              status: outcome.mapped.status,
+            };
       },
     });
-
-    logLine({
-      evt: 'done',
-      requestId,
-      round: stages[0]?.round ?? (baseRequirement ? 2 : 1),
-      status: result.status,
-      totalMs: Date.now() - startedAt,
-      llmCalls,
-    });
-
-    return Response.json(result, { headers: { 'x-request-id': requestId } });
-  } catch (err) {
-    const mapped = toApiError(err);
-    const failedStage = stages[stages.length - 1];
-    logLine({
-      evt: 'fail',
-      requestId,
-      round: failedStage?.round ?? (baseRequirement ? 2 : 1),
-      stage: failedStage?.stage,
-      totalMs: Date.now() - startedAt,
-      llmCalls,
-      code: mapped.code,
-      status: mapped.status,
-      errorKind: failedStage?.errorKind ?? null,
-      // 只记错误类型，不记消息正文：解析类异常的 message 可能带出模型输出片段
-      errorName: err instanceof Error ? err.name : typeof err,
-    });
-    return Response.json(
-      { error: mapped.message, code: mapped.code },
-      { status: mapped.status, headers: { 'x-request-id': requestId } },
-    );
   }
+
+  // ── 原有 JSON 路径（默认，行为完全不变） ───────────────────────────
+  const outcome = await executeAnalyze(base);
+  if (outcome.ok) {
+    return Response.json(outcome.result, { headers: { 'x-request-id': requestId } });
+  }
+  return Response.json(
+    { error: outcome.mapped.message, code: outcome.mapped.code },
+    { status: outcome.mapped.status, headers: { 'x-request-id': requestId } },
+  );
 }

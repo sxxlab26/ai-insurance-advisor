@@ -16,6 +16,7 @@ import type {
 import { getProductDetailUrl } from "@/lib/product-advisor";
 import { buildAnalyzeBody } from "@/lib/analyze-payload";
 import { CLIENT_TIMEOUT_MS, describeFailure, waitingHint } from "@/lib/ui-feedback";
+import { consumeAnalyzeResponse, type AnalyzeStreamEvent } from "@/lib/analyze-stream-client";
 
 /** /api/analyze 返回体的前端投影（只取前端需要的字段，忽略内部结构） */
 type ApiResult = {
@@ -45,6 +46,19 @@ const INSURANCE_TYPE_PURPOSE: Record<string, string> = {
   医疗险: "主要用于住院及医疗费用风险。",
   意外险: "主要用于意外伤害相关风险保障。",
   年金险: "主要用于长期养老或稳定现金流规划。",
+};
+
+/**
+ * 服务端 stage 事件 → 用户向措辞。
+ * 只翻译「已经完成的阶段」，未登记的阶段名不猜、不显示，避免说出协议没给的信息。
+ */
+const STAGE_LABEL: Record<string, string> = {
+  m1: "需求提取",
+  m2: "澄清信息合并",
+  m3: "保障缺口判断",
+  m35: "已有保障整理",
+  m4: "产品匹配",
+  m5: "报告整理",
 };
 
 /** 保障领域 → 用户向的中文短标签（「已覆盖方向」标签用，不参与任何判断） */
@@ -488,6 +502,18 @@ export default function AdvisorApp() {
   const [emptyInput, setEmptyInput] = useState(false);
   /** 等待秒数：分析耗时较长时给用户「仍在运行」的反馈 */
   const [elapsed, setElapsed] = useState(0);
+  /**
+   * 流式连接状态：只反映协议真实事件，不是估算出来的进度。
+   * - streamConnected：已收到 started / heartbeat（即连接确实活着）；
+   * - lastStageLabel：最后一条 stage（**已完成**的阶段）的措辞。
+   */
+  const [streamConnected, setStreamConnected] = useState(false);
+  const [lastStageLabel, setLastStageLabel] = useState<string | null>(null);
+  /**
+   * 长时间（90s）没有收到任何合法事件：只改等待区的措辞，**不改请求状态**。
+   * 没有消息不等于后端已经停止，所以既不取消请求、也不提示失败。
+   */
+  const [idleWaiting, setIdleWaiting] = useState(false);
   /** 同一时刻只允许一个请求（防连点、防回车重复触发） */
   const inFlight = useRef(false);
 
@@ -499,6 +525,26 @@ export default function AdvisorApp() {
     return () => window.clearInterval(timer);
   }, [phase, submitting]);
 
+  /**
+   * 流事件 → 等待提示的输入。
+   * `progress`（单次模型调用已结束）刻意不展示：它不是“实时生成进度”，
+   * 也不该让用户以为报告正在逐字产出。
+   */
+  function handleStreamEvent(event: AnalyzeStreamEvent) {
+    // 任何合法事件都说明连接仍在活动：解除「长时间没有消息」的提示
+    setIdleWaiting(false);
+    if (event.type === "started" || event.type === "heartbeat") {
+      // heartbeat 只证明连接还活着，不代表任何业务进展
+      setStreamConnected(true);
+      return;
+    }
+    if (event.type === "stage") {
+      setStreamConnected(true);
+      // 只翻译已登记的阶段名；未登记的保持原提示，不臆造
+      setLastStageLabel(STAGE_LABEL[event.stage] ?? null);
+    }
+  }
+
   async function analyze(
     nextInput: string,
     clarificationAnswer?: string,
@@ -509,6 +555,10 @@ export default function AdvisorApp() {
     inFlight.current = true;
     // 两轮都重新计时：澄清页提交同样需要「已等待 N 秒」的反馈
     setElapsed(0);
+    // 每次请求都重建连接状态：不沿用上一次的 reader / controller / 提示
+    setStreamConnected(false);
+    setLastStageLabel(null);
+    setIdleWaiting(false);
     if (origin === "start") {
       setPhase("loading");
     } else {
@@ -518,33 +568,21 @@ export default function AdvisorApp() {
     setSubmitError(null);
     setBlankError(null);
 
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), CLIENT_TIMEOUT_MS);
-    try {
-      const res = await fetch("/api/analyze", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(buildAnalyzeBody(nextInput, clarificationAnswer, baseRequirement)),
-        signal: controller.signal,
-      });
-      // 网关错误（如平台 504）可能返回 HTML，解析失败不能当成成功
-      const data = (await res.json().catch(() => null)) as ApiResult | null;
-      if (!res.ok || data === null || data.error) {
-        const message = describeFailure(
-          data?.code,
-          res.status === 504
-            ? "服务端处理超时，这次分析没有完成。可以重试。"
-            : "请求失败，请稍后重试。",
-        );
-        // 澄清页失败：留在原页面，已填答案与补充说明全部保留，可直接重试
-        if (origin === "answer") {
-          setSubmitError(message);
-        } else {
-          setError(message);
-          setPhase("error");
-        }
-        return;
+    const timeoutMessage = "等待超过 4 分钟，已停止本次请求。分析可能没有完成，可以重试。";
+    const networkMessage = "网络错误，请求没有送达或连接中断。请检查网络后重试。";
+
+    /** 失败只改提示，不动已填答案 / 补充说明 / 快照：用户可以直接重试 */
+    const fail = (message: string) => {
+      if (origin === "answer") {
+        setSubmitError(message);
+      } else {
+        setError(message);
+        setPhase("error");
       }
+    };
+
+    /** 结果装配沿用原有分支与字段来源，流式与非流式走同一份 */
+    const applyResult = (data: ApiResult) => {
       if (data.status === "needs_clarification") {
         setQuestions(data.clarification?.questions ?? []);
         setAnswers({});
@@ -559,18 +597,82 @@ export default function AdvisorApp() {
       setCandidateSummary(data.advisor?.summary ?? null);
       setCoverageAnalyses(data.existingCoverage ?? []);
       setPhase("completed");
+    };
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), CLIENT_TIMEOUT_MS);
+    try {
+      const res = await fetch("/api/analyze", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          // 显式协商 NDJSON；不带该头时服务端仍返回原有一次性 JSON
+          accept: "application/x-ndjson",
+        },
+        body: JSON.stringify(buildAnalyzeBody(nextInput, clarificationAnswer, baseRequirement)),
+        signal: controller.signal,
+      });
+
+      const outcome = await consumeAnalyzeResponse(res, {
+        signal: controller.signal,
+        onEvent: handleStreamEvent,
+        // 90s 没有消息只切措辞：不取消请求、不提示失败
+        onIdleWarning: () => setIdleWaiting(true),
+      });
+
+      // 非流式响应（参数错误 / 配置错误 / 网关 HTML）：完全沿用原有判定逻辑
+      if (outcome.kind === "legacy-json") {
+        const data = outcome.data as ApiResult | null;
+        if (!outcome.resOk || data === null || data.error) {
+          fail(
+            describeFailure(
+              data?.code,
+              outcome.status === 504
+                ? "服务端处理超时，这次分析没有完成。可以重试。"
+                : "请求失败，请稍后重试。",
+            ),
+          );
+          return;
+        }
+        applyResult(data);
+        return;
+      }
+
+      if (outcome.kind === "result") {
+        // 前瞻性防御：result.data 与服务端 JSON 响应同构，原样交给原有装配
+        applyResult(outcome.data as unknown as ApiResult);
+        return;
+      }
+
+      if (outcome.kind === "stream-error") {
+        // 流开始后 HTTP 可能仍是 200，不能只看状态码：
+        // 优先用稳定错误码映射文案，未知码则直接采用服务端给的可读说明
+        fail(
+          describeFailure(
+            outcome.code,
+            outcome.message || "请求失败，请稍后重试。",
+          ),
+        );
+        return;
+      }
+
+      if (outcome.kind === "aborted") {
+        fail(timeoutMessage);
+        return;
+      }
+
+      if (outcome.kind === "incomplete") {
+        // 流正常关闭但没有 result/error：属于不完整响应，绝不能当成功
+        fail("与分析服务的连接提前结束，没有拿到完整结果。这次分析没有完成，可以重试。");
+        return;
+      }
+
+      // read-error：读取途中 reader 或网络报错
+      fail(networkMessage);
     } catch (err) {
       // 区分「自己被超时取消」与「网络异常」：不把两种情况混成一句话
       const aborted = err instanceof DOMException && err.name === "AbortError";
-      const message = aborted
-        ? "等待超过 4 分钟，已停止本次请求。分析可能没有完成，可以重试。"
-        : "网络错误，请求没有送达或连接中断。请检查网络后重试。";
-      if (origin === "answer") {
-        setSubmitError(message);
-      } else {
-        setError(message);
-        setPhase("error");
-      }
+      fail(aborted ? timeoutMessage : networkMessage);
     } finally {
       window.clearTimeout(timer);
       inFlight.current = false;
@@ -655,6 +757,10 @@ export default function AdvisorApp() {
     setEmptyInput(false);
     // 快照只服务于一次澄清流程：重新开始时清空，避免下一轮分析误用上一轮的事实
     setSnapshot(null);
+    // 连接状态属于单次请求，重新开始后必须复位，否则会残留上一轮的阶段提示
+    setStreamConnected(false);
+    setLastStageLabel(null);
+    setIdleWaiting(false);
   }
 
   /**
@@ -670,6 +776,21 @@ export default function AdvisorApp() {
     reset();
     setInput(text);
   }
+
+  /**
+   * 等待区的一行状态：只由协议真实事件推导。
+   * 没有百分比、没有“正在生成”，因为服务端只告诉我们「阶段已完成」与「连接还活着」。
+   *
+   * 长时间没有任何消息时只说明「仍在等待」——不能写成失败、中断或后端已停止，
+   * 因为中间层缓冲也会造成同样的现象，请求本身可能仍在正常进行。
+   */
+  const streamNotice = idleWaiting
+    ? "分析仍在进行，正在等待服务端返回消息……"
+    : !streamConnected
+      ? "正在连接分析服务…"
+      : lastStageLabel
+        ? `已完成${lastStageLabel}，正在等待后续分析结果…`
+        : "已连接分析服务，正在等待分析结果…";
 
   return (
     <div className="flex min-h-screen flex-col bg-zinc-50 text-zinc-900">
@@ -711,7 +832,7 @@ export default function AdvisorApp() {
           />
         )}
 
-        {phase === "loading" && <LoadingView elapsed={elapsed} />}
+        {phase === "loading" && <LoadingView elapsed={elapsed} notice={streamNotice} />}
 
         {phase === "clarification" && (
           <ClarificationView
@@ -721,6 +842,7 @@ export default function AdvisorApp() {
             notes={notes}
             submitting={submitting}
             elapsed={elapsed}
+            streamNotice={streamNotice}
             blankError={blankError}
             submitError={submitError}
             onFieldChange={(field, v) => {
@@ -766,7 +888,7 @@ export default function AdvisorApp() {
 }
 
 /** 分析中的等待界面：真实模型耗时可能较长，需要明确的「仍在运行」反馈 */
-function LoadingView({ elapsed }: { elapsed: number }) {
+function LoadingView({ elapsed, notice }: { elapsed: number; notice?: string }) {
   const stage = elapsed < 30 ? 0 : elapsed < 60 ? 1 : 2;
   return (
     <section className="mx-auto max-w-md py-12 text-center" role="status" aria-live="polite">
@@ -776,6 +898,9 @@ function LoadingView({ elapsed }: { elapsed: number }) {
       />
       <h1 className="mt-5 text-lg font-semibold text-zinc-900">正在分析你的描述</h1>
       <p className="mt-2 text-sm leading-6 text-zinc-600">{waitingHint(elapsed)}</p>
+      {notice && (
+        <p className="mt-1 break-words text-xs leading-5 text-zinc-500">{notice}</p>
+      )}
       <p className="mt-4 text-xs tabular-nums text-zinc-400">已等待 {elapsed} 秒 · 请勿重复提交</p>
       {stage === 2 && (
         <p className="mx-auto mt-3 max-w-xs text-xs leading-5 text-zinc-500">
@@ -970,6 +1095,7 @@ export function ClarificationView({
   notes,
   submitting,
   elapsed,
+  streamNotice,
   blankError,
   submitError,
   onFieldChange,
@@ -983,6 +1109,7 @@ export function ClarificationView({
   notes: string;
   submitting: boolean;
   elapsed: number;
+  streamNotice?: string;
   blankError: { kind: "empty" | "skipped"; message: string } | null;
   submitError: string | null;
   onFieldChange: (field: string, v: string | string[]) => void;
@@ -1169,6 +1296,11 @@ export function ClarificationView({
         <p className="mt-2 text-center text-[11px] leading-5 text-zinc-400 sm:hidden">
           {submitHint}
         </p>
+        {submitting && (
+          <p className="mt-1 break-words text-center text-[11px] leading-5 text-zinc-400">
+            {streamNotice}
+          </p>
+        )}
       </div>
     </div>
   );
