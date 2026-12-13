@@ -1,6 +1,7 @@
 import { runWorkflow, type WorkflowResult, type WorkflowStageTrace } from '@/lib/workflow';
 import { toApiError, type ApiErrorPayload } from '@/lib/errors';
 import type { LlmCallRecord } from '@/lib/llm';
+import type { M4CallRecord } from '@/lib/llm-providers';
 import { acceptsNdjson, createAnalyzeStreamResponse } from '@/lib/analyze-stream';
 
 /** 服务端 Node.js 运行时（依赖 process.env.XINYUN_API_KEY，不暴露给客户端） */
@@ -81,6 +82,14 @@ async function executeAnalyze(params: {
           ok: trace.ok,
           calls: trace.llmCalls ?? 0,
           productsPassed: trace.productsPassed,
+          // 仅 M4 会有这三个字段；其他阶段为 undefined，JSON 序列化时自动省略，
+          // 因此 m1/m2/m35/m5 的日志行形状与改造前完全一致。
+          // 口径：failedCalls = 传输层失败数（含超时）；timeoutCalls ⊂ failedCalls；
+          // degradedCalls = 没拿到真实模型判断的结果数（可能大于 llmCalls - failedCalls，
+          // 因为「200 + 非 JSON」在传输层算成功）。不要把 failedCalls=0 读成「全部拿到判断」。
+          failedCalls: trace.failedCalls,
+          timeoutCalls: trace.timeoutCalls,
+          degradedCalls: trace.degradedCalls,
           errorKind: trace.errorKind,
         });
         // 写流失败绝不影响业务：NdjsonChannel 内部吞异常，这里再兜一层，
@@ -93,10 +102,15 @@ async function executeAnalyze(params: {
       },
       onLlmCall: (record) => {
         llmCalls += 1;
+        // M4 语义匹配调用会额外带上产品上下文（productId / poolIndex），
+        // 用于把「哪一次调用失败/超时」定位到具体产品；其他阶段没有这两个字段。
+        const m4 = record as M4CallRecord;
         logLine({
           evt: 'llm',
           requestId,
           label: record.label,
+          productId: m4.productId,
+          poolIndex: m4.poolIndex,
           ms: record.durationMs,
           ok: record.ok,
           kind: record.kind,

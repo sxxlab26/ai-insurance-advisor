@@ -20,6 +20,7 @@ import {
   type CoverageResearchProvider,
 } from '@/lib/coverage-research';
 import {
+  isDegradedMatch,
   matchProducts,
   type ProductSemanticMatchingProvider,
 } from '@/lib/product-matching';
@@ -121,6 +122,28 @@ export interface WorkflowStageTrace {
   llmCalls?: number;
   /** M4：通过硬过滤、进入语义匹配的产品数 */
   productsPassed?: number;
+  /**
+   * M4：**传输层**调用失败次数（`LlmCallRecord.ok === false`）。
+   *
+   * 只覆盖「请求没有拿到可用响应」：超时 / 网络 / 上游非 2xx / 空内容 / 截断 / 预算耗尽。
+   * 它**不等于**「语义处理失败数」——上游返回 200 但正文不是合法 JSON 时，
+   * 传输层已经记 `ok=true`（`completeJson` 随后的解析失败不会再上报一次），
+   * 这种结果只体现在 `degradedCalls` 里。
+   * 因此 `failedCalls === 0` 只能读成「传输层没有失败」，**不能**读成「所有结果都拿到了模型判断」。
+   * 与 llmCalls 口径不同：llmCalls 记「发起过几次」，failedCalls 记「传输层失败过几次」。
+   * 仅 M4 写入，其他阶段该字段不出现（保持既有日志形状）。
+   */
+  failedCalls?: number;
+  /** M4：`failedCalls` 中因超时（含预算耗尽）失败的次数，恒为 failedCalls 的子集 */
+  timeoutCalls?: number;
+  /**
+   * M4：最终使用降级兜底的产品数量（口径是**结果**，不是调用）。
+   *
+   * 判定条件与报告层共用 `isDegradedMatch`：matchedNeeds 为空 + unknownAreas 带
+   * 「未完成匹配」标记。这些产品仍完整保留在 matches 中（不丢记录、不判 not_matched）。
+   * 与 failedCalls 无等式关系：`degradedCalls` 可能大于 `llmCalls - failedCalls`。
+   */
+  degradedCalls?: number;
   /** 失败分类（ok=false 时）：model 侧用 LlmErrorKind，预算用 budget_exceeded */
   errorKind?: string;
 }
@@ -154,8 +177,14 @@ export async function runWorkflow(
 
   // 维度一：模型调用计数与观测（不改变任何业务结果）
   let stageCalls = 0;
+  let stageFailedCalls = 0;
+  let stageTimeoutCalls = 0;
   const observe: LlmCallObserver = (record) => {
     stageCalls += 1;
+    if (!record.ok) {
+      stageFailedCalls += 1;
+      if (record.kind === 'timeout') stageTimeoutCalls += 1;
+    }
     try {
       options.onLlmCall?.(record);
     } catch {
@@ -178,14 +207,24 @@ export async function runWorkflow(
   async function stage<T>(
     name: WorkflowStageName,
     fn: () => Promise<T> | T,
-    detail?: (out: T) => Pick<WorkflowStageTrace, 'productsPassed'>,
+    detail?: (out: T) => Pick<WorkflowStageTrace, 'productsPassed' | 'degradedCalls'>,
   ): Promise<T> {
     if (deadline !== undefined && Date.now() >= deadline) {
       emit({ stage: name, round, durationMs: 0, ok: false, llmCalls: 0, errorKind: 'budget_exceeded' });
       throw new WorkflowBudgetError(name, Date.now() - requestStartedAt);
     }
     stageCalls = 0;
+    stageFailedCalls = 0;
+    stageTimeoutCalls = 0;
     const startedAt = now();
+    // 失败 / 超时调用计数只对 M4 输出：`ok`（阶段没抛错）、`failedCalls`（传输层失败数）、
+    // `degradedCalls`（没拿到真实模型判断的结果数）是三个不同口径，M4 需要能分别看到；
+    // 其他阶段维持原有日志字段不变。
+    // 注意：必须在 emit 时（而不是 fn() 之前）读取计数，否则会拿到初始值 0。
+    const callHealth = (): Pick<WorkflowStageTrace, 'failedCalls' | 'timeoutCalls'> =>
+      name === 'm4'
+        ? { failedCalls: stageFailedCalls, timeoutCalls: stageTimeoutCalls }
+        : {};
     try {
       const out = await fn();
       emit({
@@ -194,6 +233,7 @@ export async function runWorkflow(
         durationMs: Math.round(now() - startedAt),
         ok: true,
         llmCalls: stageCalls,
+        ...callHealth(),
         ...(detail ? detail(out) : {}),
       });
       return out;
@@ -204,6 +244,7 @@ export async function runWorkflow(
         durationMs: Math.round(now() - startedAt),
         ok: false,
         llmCalls: stageCalls,
+        ...callHealth(),
         errorKind:
           err instanceof LlmError
             ? err.kind
@@ -264,10 +305,15 @@ export async function runWorkflow(
   );
 
   // M4（硬过滤确定性 + 语义匹配受控并发）
+  // productsPassed = 通过硬过滤、进入语义匹配的产品数（不是「模型判定匹配成功」的产品数）；
+  // degradedCalls = 其中使用了降级兜底（未获得真实模型判断）的数量。
   const matching = await stage(
     'm4',
     () => matchProducts(requirement, gaps, existingCoverage, products, semanticProvider),
-    (out) => ({ productsPassed: out.matches.length }),
+    (out) => ({
+      productsPassed: out.matches.length,
+      degradedCalls: out.matches.filter((m) => isDegradedMatch(m)).length,
+    }),
   );
 
   // M5（纯确定性装配，不调用模型）

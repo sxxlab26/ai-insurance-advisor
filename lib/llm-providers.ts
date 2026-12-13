@@ -9,7 +9,8 @@
  * - 证据不足时如实 uncertain / unknown，不假装确定。
  */
 
-import { completeJson, LLM_TIMEOUT_MS, type LlmCallObserver } from '@/lib/llm';
+import { completeJson, LLM_TIMEOUT_MS, type LlmCallObserver, type LlmCallRecord } from '@/lib/llm';
+import { LlmError } from '@/lib/errors';
 import { GAP_TYPES } from '@/lib/types';
 import type {
   CoverageDetails,
@@ -26,6 +27,7 @@ import type {
   CoverageResearchResult,
 } from '@/lib/coverage-research';
 import { LocalKnowledgeRetriever, type KnowledgeRetriever } from '@/lib/knowledge-base';
+import { degradedSemanticMatchResult } from '@/lib/product-matching';
 import type {
   ProductSemanticMatchingInput,
   ProductSemanticMatchingResult,
@@ -46,6 +48,34 @@ export interface LlmProviderOptions {
   deadline?: number;
   /** 调用级观测回调（耗时 / 成败 / token） */
   observer?: LlmCallObserver;
+}
+
+/**
+ * M4 单次语义匹配调用的产品维度上下文（只用于日志归因）。
+ * 只含产品目录 id 与候选池序号：不含用户输入、不含 Prompt、不含任何凭据。
+ */
+export interface M4CallMeta {
+  /** 产品目录 id（如 darwin-12），把一次 m4.match 调用精确定位到产品 */
+  productId: string;
+  /** 候选池内序号（0-based，按通过硬过滤的候选顺序） */
+  poolIndex?: number;
+}
+
+/**
+ * 带 M4 产品上下文的观测记录。
+ *
+ * 为什么不改 lib/llm.ts 的 LlmCallRecord：那是所有阶段共用的传输层契约，
+ * 为一个阶段的日志字段扩公共类型，会让 m1/m2/m35/m5 的记录也出现「本该为空」的字段。
+ * 这里用「provider 侧包装观测器」的方式附加字段，其他阶段的记录形状完全不变。
+ */
+export type M4CallRecord = LlmCallRecord & M4CallMeta;
+
+/** 把产品上下文附加到调用记录上，再转交给上层观测器（不改变记录原有内容） */
+function withM4Meta(observer: LlmCallObserver, meta: M4CallMeta): LlmCallObserver {
+  return (record) => {
+    const decorated: M4CallRecord = { ...record, ...meta };
+    observer(decorated);
+  };
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -206,18 +236,21 @@ export class LlmProductSemanticMatchingProvider implements ProductSemanticMatchi
         label: 'm4.match',
         timeoutMs: LLM_TIMEOUT_MS.semantic,
         deadline: this.options.deadline,
-        observer: this.options.observer,
+        observer: this.options.observer
+          ? withM4Meta(this.options.observer, {
+              productId: input.product.id,
+              poolIndex: input.poolIndex,
+            })
+          : undefined,
       });
       return normalizeSemanticMatchingResult(raw);
-    } catch {
-      // LLM 失败 / 解析失败 → 保守回退，不假装确定
-      return {
-        matchStatus: 'uncertain',
-        matchedNeeds: [],
-        unmatchedNeeds: [],
-        evidence: [],
-        unknownAreas: ['语义匹配 LLM 调用失败，无法判断'],
-      };
+    } catch (err) {
+      // LLM 失败 / 解析失败 → 保守回退，不假装确定。
+      // 超时与其它失败必须可区分：两者都留在 uncertain，但提示语不同，
+      // 避免「没跑完」被读成「模型认为不匹配」或「模型判断不确定」。
+      return degradedSemanticMatchResult(
+        err instanceof LlmError && err.kind === 'timeout' ? 'timeout' : 'failure',
+      );
     }
   }
 }

@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { buildAdvisorReport } from '@/lib/advisor-report';
+import { SEMANTIC_MATCH_TIMEOUT_NOTE } from '@/lib/product-matching';
 import type {
   Candidate,
   CoverageGap,
@@ -389,5 +390,125 @@ describe('buildAdvisorReport —— nextSteps 与候选产品一致（P3 回归�
     expect(report.familyCoverageNotes).toContain('父母均有基本医疗保险');
     expect(report.existingCoverage).toHaveLength(0);
     expect(report.overview.hasExistingCoverage).toBe(false);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────
+// P0-4：未完成匹配的产品不能仅凭险种触发「查看产品」建议
+// ─────────────────────────────────────────────────────────────
+
+/** 语义匹配超时 / 失败 → 未完成匹配（matchedNeeds 必为空 + 显式标记文案） */
+function degradedCandidate(insuranceType: InsuranceType, productId = 'p9'): Candidate {
+  return {
+    ...candidate(insuranceType, [], productId),
+    matchStatus: 'uncertain',
+    unknownAreas: [SEMANTIC_MATCH_TIMEOUT_NOTE],
+  };
+}
+
+/** 模型真实给出的「不确定」（已完成判断，只是结论不确定） */
+function uncertainCandidate(insuranceType: InsuranceType, productId = 'p8'): Candidate {
+  return {
+    ...candidate(insuranceType, [], productId),
+    matchStatus: 'uncertain',
+    unknownAreas: ['产品条款未写明等待期'],
+  };
+}
+
+describe('buildAdvisorReport —— 未完成匹配不产生「查看产品」建议（P0-4）', () => {
+  it('P0-4-1. 唯一候选是降级的 → 不出现「查看…产品」，改为核对 / 补充信息', () => {
+    const report = buildAdvisorReport(
+      requirement(),
+      gapAnalysis([gap('medical', 'potential')]),
+      [],
+      matching(),
+      [degradedCandidate('医疗险')],
+    );
+
+    expect(report.nextSteps.some((s) => /查看.*产品/.test(s))).toBe(false);
+    expect(report.nextSteps.some((s) => s.includes('核对') || s.includes('补充'))).toBe(true);
+  });
+
+  it('P0-4-2. 不误伤「正常完成的 uncertain」：仍提示查看该方向产品', () => {
+    const report = buildAdvisorReport(
+      requirement(),
+      gapAnalysis([gap('medical', 'potential')]),
+      [],
+      matching(),
+      [uncertainCandidate('医疗险')],
+    );
+
+    expect(report.nextSteps.some((s) => s.includes('查看') && s.includes('医疗保障'))).toBe(true);
+  });
+
+  it('P0-4-3. 不把真正匹配的产品排除：matched 候选仍提示查看', () => {
+    const report = buildAdvisorReport(
+      requirement(),
+      gapAnalysis([gap('medical', 'potential')]),
+      [],
+      matching(),
+      [candidate('医疗险', ['medical'])],
+    );
+
+    expect(report.nextSteps.some((s) => s.includes('查看') && s.includes('医疗保障'))).toBe(true);
+  });
+
+  it('P0-4-4. 混合场景：降级方向不提示查看，其他真正匹配的方向照常提示', () => {
+    const report = buildAdvisorReport(
+      requirement(),
+      gapAnalysis([gap('medical', 'potential'), gap('accident', 'potential')]),
+      [],
+      matching(),
+      [degradedCandidate('医疗险'), candidate('意外险', ['accident'], 'p2')],
+    );
+    const text = report.nextSteps.join('｜');
+
+    expect(text).toContain('查看意外保障相关产品');
+    expect(text).not.toMatch(/查看医疗保障相关产品/);
+  });
+
+  it('P0-4-5. 超时原因对用户可见（进入 unknowns），但不改变 gap 状态', () => {
+    const degradedMatch: ProductMatchingResult = {
+      matches: [
+        {
+          productId: 'p9',
+          matchStatus: 'uncertain',
+          matchedNeeds: [],
+          unmatchedNeeds: [],
+          constraints: [],
+          evidence: [],
+          unknownAreas: [SEMANTIC_MATCH_TIMEOUT_NOTE],
+        },
+      ],
+      filteredOutProducts: [],
+    };
+    const gaps = gapAnalysis([gap('medical', 'potential')]);
+    const report = buildAdvisorReport(requirement(), gaps, [], degradedMatch, [
+      degradedCandidate('医疗险'),
+    ]);
+
+    expect(report.unknowns).toContain(SEMANTIC_MATCH_TIMEOUT_NOTE);
+    expect(report.gaps.map((g) => `${g.type}:${g.status}`)).toEqual(['medical:potential']);
+    expect(report.nextSteps.some((s) => /查看.*产品/.test(s))).toBe(false);
+  });
+
+  it('P0-4-6. 防御分支：未传 candidates 时，带降级标记的 match 也不产生「查看产品」', () => {
+    const degradedMatch: ProductMatchingResult = {
+      matches: [
+        {
+          productId: 'p9',
+          matchStatus: 'matched', // 异常形态（当前实现不会产生），验证防御分支
+          matchedNeeds: [],
+          unmatchedNeeds: [],
+          constraints: [],
+          evidence: [],
+          unknownAreas: [SEMANTIC_MATCH_TIMEOUT_NOTE],
+        },
+      ],
+      filteredOutProducts: [],
+    };
+    const report = buildAdvisorReport(requirement(), gapAnalysis([gap('medical', 'potential')]), [], degradedMatch);
+
+    expect(report.nextSteps.some((s) => /查看.*产品/.test(s))).toBe(false);
   });
 });

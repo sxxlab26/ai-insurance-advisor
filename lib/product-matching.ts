@@ -20,6 +20,7 @@
 
 import { INSURANCE_TYPE_TO_GAP_TYPE } from '@/lib/gap';
 import { mapWithConcurrency } from '@/lib/concurrency';
+import { LlmError } from '@/lib/errors';
 import type {
   CoverageGap,
   ExistingCoverageAnalysis,
@@ -211,6 +212,11 @@ export interface ProductSemanticMatchingInput {
   existingCoverageAnalyses: ExistingCoverageAnalysis[];
   product: Product;
   hardFilter: HardFilterResult;
+  /**
+   * 候选池内序号（0-based，按「通过硬过滤」的候选顺序）。
+   * 仅用于把一次模型调用对应回具体候选（日志归因），不参与任何匹配判断。
+   */
+  poolIndex?: number;
 }
 
 export interface ProductSemanticMatchingResult {
@@ -219,6 +225,59 @@ export interface ProductSemanticMatchingResult {
   unmatchedNeeds: GapType[];
   evidence: string[];
   unknownAreas: string[];
+}
+
+// ─────────────────────────────────────────────────────────────
+// 「未完成匹配」的显式标记（超时 / 调用失败）
+//
+// matchStatus 枚举是业务契约（matched / partial / not_matched / uncertain），
+// 不因「这次没跑完」而扩枚举，更不把超时判成 not_matched；
+// 但「模型判断不确定」与「这次根本没拿到模型判断」必须可区分，
+// 否则报告层会把未完成当成结论，甚至据此给出「可以去看这款产品」的建议。
+// ─────────────────────────────────────────────────────────────
+
+/** 超时导致语义匹配未完成时的显式标记文案（写入 unknownAreas） */
+export const SEMANTIC_MATCH_TIMEOUT_NOTE =
+  '本次语义匹配未在时限内完成（超时），不代表该产品不匹配。';
+
+/** 非超时失败（解析 / 网络 / 上游 HTTP 等）导致语义匹配未完成时的显式标记文案 */
+export const SEMANTIC_MATCH_FAILURE_NOTE =
+  '本次语义匹配未能完成（调用失败），不代表该产品不匹配。';
+
+/** 该条 unknownAreas 是否表示「语义匹配未完成」（而非模型给出的不确定判断） */
+export function isDegradedMatchNote(note: string): boolean {
+  return note === SEMANTIC_MATCH_TIMEOUT_NOTE || note === SEMANTIC_MATCH_FAILURE_NOTE;
+}
+
+/**
+ * 该匹配结果是否使用了降级兜底。
+ * 判定条件：matchedNeeds 为空 且 unknownAreas 带「未完成匹配」标记。
+ * 只读判断，不改变任何状态；正常完成的 uncertain（无标记）不会被误判。
+ */
+export function isDegradedMatch(match: {
+  matchedNeeds: readonly GapType[];
+  unknownAreas: readonly string[];
+}): boolean {
+  return match.matchedNeeds.length === 0 && match.unknownAreas.some(isDegradedMatchNote);
+}
+
+/**
+ * 构造「未完成匹配」的降级结果。
+ * 唯一的合法形态：matchStatus=uncertain + 空证据 + 显式标记文案。
+ * 绝不伪造匹配证据，也绝不把结果丢弃。
+ */
+export function degradedSemanticMatchResult(
+  reason: 'timeout' | 'failure',
+): ProductSemanticMatchingResult {
+  return {
+    matchStatus: 'uncertain',
+    matchedNeeds: [],
+    unmatchedNeeds: [],
+    evidence: [],
+    unknownAreas: [
+      reason === 'timeout' ? SEMANTIC_MATCH_TIMEOUT_NOTE : SEMANTIC_MATCH_FAILURE_NOTE,
+    ],
+  };
 }
 
 /**
@@ -300,7 +359,7 @@ export async function matchProducts(
   const semantics = await mapWithConcurrency(
     candidates,
     M4_CONCURRENCY,
-    async (candidate): Promise<ProductSemanticMatchingResult> => {
+    async (candidate, index): Promise<ProductSemanticMatchingResult> => {
       try {
         return await provider.match({
           requirement,
@@ -308,16 +367,14 @@ export async function matchProducts(
           existingCoverageAnalyses: existingCoverage,
           product: candidate.product,
           hardFilter: candidate.hardFilter,
+          poolIndex: index,
         });
-      } catch {
-        // 单个产品调用失败不中断其他产品：沿用既有 uncertain 降级语义
-        return {
-          matchStatus: 'uncertain',
-          matchedNeeds: [],
-          unmatchedNeeds: [],
-          evidence: [],
-          unknownAreas: ['语义匹配调用失败，无法判断'],
-        };
+      } catch (err) {
+        // 单个产品调用失败不中断其他产品：沿用既有 uncertain 降级语义，
+        // 但把「超时」与「其他失败」分开标记 —— 超时不得被折叠成普通的「判断不确定」。
+        return degradedSemanticMatchResult(
+          err instanceof LlmError && err.kind === 'timeout' ? 'timeout' : 'failure',
+        );
       }
     },
   );

@@ -2,12 +2,18 @@ import { describe, it, expect } from 'vitest';
 import { demoProducts } from '@/data/demo-products';
 import {
   computeRemainingNeeds,
+  degradedSemanticMatchResult,
   hardFilterProduct,
+  isDegradedMatch,
+  isDegradedMatchNote,
   matchProducts,
   M4_CONCURRENCY,
   MockProductSemanticMatchingProvider,
+  SEMANTIC_MATCH_FAILURE_NOTE,
+  SEMANTIC_MATCH_TIMEOUT_NOTE,
 } from '@/lib/product-matching';
 import type { ProductSemanticMatchingProvider } from '@/lib/product-matching';
+import { LlmError } from '@/lib/errors';
 import type {
   CoverageGap,
   ExistingCoverageAnalysis,
@@ -678,7 +684,7 @@ describe('M4 —— 语义匹配并发（并发上限 / 顺序 / 失败隔离）
     expect(result.matches).toHaveLength(4);
     const failed = result.matches.find((m) => m.productId === 'bulk-medical-2');
     expect(failed?.matchStatus).toBe('uncertain');
-    expect(failed?.unknownAreas.join()).toContain('语义匹配调用失败');
+    expect(failed?.unknownAreas).toContain(SEMANTIC_MATCH_FAILURE_NOTE);
     // 其余产品不受影响
     for (const id of ['bulk-medical-0', 'bulk-medical-1', 'bulk-medical-3']) {
       expect(result.matches.find((m) => m.productId === id)?.matchStatus).toBe('matched');
@@ -732,5 +738,134 @@ describe('M4 —— 语义匹配并发（并发上限 / 顺序 / 失败隔离）
       );
       expect(m.matchStatus).toBe('partial');
     }
+  });
+});
+
+describe('M4 —— 未完成匹配的显式标记（P0：超时 / 失败可区分）', () => {
+  function providerOf(fn: (id: string) => Promise<ReturnType<typeof degradedSemanticMatchResult>>) {
+    const p: ProductSemanticMatchingProvider = {
+      async match(input) {
+        return fn(input.product.id);
+      },
+    };
+    return p;
+  }
+
+  it('P0-3-1. 超时抛错 → uncertain + 超时文案，不被判成 not_matched', async () => {
+    const result = await matchProducts(
+      makeRequirement({ age: field(30), city: field('上海'), occupation: field('产品经理') }),
+      makeGaps([gap('medical')]),
+      [],
+      demoProducts,
+      providerOf(async () => {
+        throw new LlmError('timeout', 'LLM 请求超时（90000ms）');
+      }),
+    );
+
+    expect(result.matches.length).toBeGreaterThan(0);
+    for (const m of result.matches) {
+      expect(m.matchStatus).toBe('uncertain');
+      expect(m.matchStatus).not.toBe('not_matched');
+      expect(m.unknownAreas).toContain(SEMANTIC_MATCH_TIMEOUT_NOTE);
+      expect(m.evidence.filter((e) => e.includes('超时'))).toEqual([]); // 不伪造匹配证据
+    }
+  });
+
+  it('P0-3-2. 超时与普通失败使用不同文案（可区分）', async () => {
+    const timeoutResult = await matchProducts(
+      makeRequirement({ age: field(30), city: field('上海'), occupation: field('产品经理') }),
+      makeGaps([gap('medical')]),
+      [],
+      demoProducts,
+      providerOf(async () => {
+        throw new LlmError('timeout', 'timeout');
+      }),
+    );
+    const failResult = await matchProducts(
+      makeRequirement({ age: field(30), city: field('上海'), occupation: field('产品经理') }),
+      makeGaps([gap('medical')]),
+      [],
+      demoProducts,
+      providerOf(async () => {
+        throw new LlmError('http', 'LLM API 500', { status: 500 });
+      }),
+    );
+
+    expect(timeoutResult.matches[0].unknownAreas).toContain(SEMANTIC_MATCH_TIMEOUT_NOTE);
+    expect(timeoutResult.matches[0].unknownAreas).not.toContain(SEMANTIC_MATCH_FAILURE_NOTE);
+    expect(failResult.matches[0].unknownAreas).toContain(SEMANTIC_MATCH_FAILURE_NOTE);
+    expect(failResult.matches[0].unknownAreas).not.toContain(SEMANTIC_MATCH_TIMEOUT_NOTE);
+    // 文案本身必须声明「不代表不匹配」
+    expect(SEMANTIC_MATCH_TIMEOUT_NOTE).toContain('不代表该产品不匹配');
+    expect(SEMANTIC_MATCH_FAILURE_NOTE).toContain('不代表该产品不匹配');
+  });
+
+  it('P0-3-3. 降级不丢记录：调用数、结果数、顺序都不变', async () => {
+    const ids: string[] = [];
+    const result = await matchProducts(
+      makeRequirement({ age: field(30), city: field('上海'), occupation: field('产品经理') }),
+      makeGaps([gap('medical')]),
+      [],
+      demoProducts,
+      {
+        async match(input) {
+          ids.push(input.product.id);
+          throw new LlmError('timeout', 'timeout');
+        },
+      },
+    );
+
+    expect(result.matches.map((m) => m.productId)).toEqual(ids);
+    expect(result.matches.length).toBe(ids.length);
+  });
+
+  it('P0-1-1. 每个候选都能拿到自己的 poolIndex（0-based，与候选顺序一致）', async () => {
+    const seen: Array<{ id: string; poolIndex?: number }> = [];
+    await matchProducts(
+      makeRequirement({ age: field(30), city: field('上海'), occupation: field('产品经理') }),
+      makeGaps([gap('medical')]),
+      [],
+      demoProducts,
+      {
+        async match(input) {
+          seen.push({ id: input.product.id, poolIndex: input.poolIndex });
+          return degradedSemanticMatchResult('failure');
+        },
+      },
+    );
+
+    expect(seen.length).toBeGreaterThan(1);
+    expect(seen.map((s) => s.poolIndex)).toEqual(seen.map((_, i) => i));
+    expect(new Set(seen.map((s) => s.id)).size).toBe(seen.length); // 一次调用只对应一个产品
+  });
+
+  it('P0-3-4. isDegradedMatch：正常 uncertain / matched 一律不误判为降级', () => {
+    expect(isDegradedMatch(degradedSemanticMatchResult('timeout'))).toBe(true);
+    expect(isDegradedMatch(degradedSemanticMatchResult('failure'))).toBe(true);
+
+    // 标记判定只认这两种固定文案
+    expect(isDegradedMatchNote(SEMANTIC_MATCH_TIMEOUT_NOTE)).toBe(true);
+    expect(isDegradedMatchNote(SEMANTIC_MATCH_FAILURE_NOTE)).toBe(true);
+    expect(isDegradedMatchNote('产品条款未写明等待期')).toBe(false);
+
+    // 模型真实给出的不确定（无降级标记）
+    expect(
+      isDegradedMatch({ matchedNeeds: [], unknownAreas: ['产品条款未写明等待期'] }),
+    ).toBe(false);
+
+    // 真正匹配成功的产品
+    expect(
+      isDegradedMatch({ matchedNeeds: ['medical'], unknownAreas: [] }),
+    ).toBe(false);
+  });
+
+  it('P0-3-5. 降级结果形态固定：uncertain + 空需要 + 空证据', () => {
+    expect(degradedSemanticMatchResult('timeout')).toEqual({
+      matchStatus: 'uncertain',
+      matchedNeeds: [],
+      unmatchedNeeds: [],
+      evidence: [],
+      unknownAreas: [SEMANTIC_MATCH_TIMEOUT_NOTE],
+    });
   });
 });

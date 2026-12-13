@@ -328,3 +328,95 @@ describe('NDJSON 流式路径（带 Accept）', () => {
     expect(logs.some((l) => l.evt === 'fail')).toBe(false);
   });
 });
+
+describe('M4 可观测性日志（P0-1 / P0-2）', () => {
+  it('m4.match 日志带 productId / poolIndex；其他阶段日志不带', async () => {
+    mockWorkflow(async (options) => {
+      const opts = options as {
+        onStage?: (t: Record<string, unknown>) => void;
+        onLlmCall?: (r: Record<string, unknown>) => void;
+      };
+      opts.onLlmCall?.({
+        label: 'm4.match',
+        durationMs: 90006,
+        ok: false,
+        kind: 'timeout',
+        productId: 'demo-medical-a',
+        poolIndex: 3,
+      });
+      opts.onLlmCall?.({ label: 'm35.research', durationMs: 12021, ok: true });
+      opts.onStage?.({
+        stage: 'm4',
+        round: 2,
+        durationMs: 90015,
+        ok: true,
+        llmCalls: 6,
+        productsPassed: 6,
+        failedCalls: 1,
+        timeoutCalls: 1,
+        degradedCalls: 1,
+      });
+      opts.onStage?.({ stage: 'm3', round: 2, durationMs: 0, ok: true, llmCalls: 0 });
+      return sampleResult;
+    });
+
+    const response = await POST(makeRequest({ input: '28岁，上海' }));
+    expect(response.status).toBe(200);
+
+    const m4Llm = logs.find((l) => l.evt === 'llm' && l.label === 'm4.match');
+    expect(m4Llm).toBeDefined();
+    expect(m4Llm!.productId).toBe('demo-medical-a');
+    expect(m4Llm!.poolIndex).toBe(3);
+    expect(m4Llm!.kind).toBe('timeout');
+    // 不含用户敏感信息 / Prompt / 凭据
+    expect(JSON.stringify(m4Llm)).not.toContain('Bearer');
+    // 字段集合固定（本次 mock 未提供 usage / status，故序列化后不存在这些键）
+    expect(Object.keys(m4Llm!).sort()).toEqual(
+      ['evt', 'kind', 'label', 'ms', 'ok', 'poolIndex', 'productId', 'requestId', 'tag'].sort(),
+    );
+
+    // 其他阶段的 llm 日志不带 M4 字段（JSON 序列化后连键都不存在）
+    const m35Llm = logs.find((l) => l.evt === 'llm' && l.label === 'm35.research');
+    expect(m35Llm).toBeDefined();
+    expect('productId' in m35Llm!).toBe(false);
+    expect('poolIndex' in m35Llm!).toBe(false);
+  });
+
+  it('m4 stage 日志带 failedCalls / timeoutCalls / degradedCalls；其他阶段不带', async () => {
+    mockWorkflow(async (options) => {
+      const opts = options as { onStage?: (t: Record<string, unknown>) => void };
+      opts.onStage?.({
+        stage: 'm4',
+        round: 2,
+        durationMs: 90015,
+        ok: true,
+        llmCalls: 6,
+        productsPassed: 6,
+        failedCalls: 1,
+        timeoutCalls: 1,
+        degradedCalls: 1,
+      });
+      opts.onStage?.({ stage: 'm3', round: 2, durationMs: 0, ok: true, llmCalls: 0 });
+      return sampleResult;
+    });
+
+    await POST(makeRequest({ input: '28岁，上海' }));
+
+    const m4 = logs.find((l) => l.evt === 'stage' && l.stage === 'm4');
+    expect(m4).toBeDefined();
+    expect(m4).toMatchObject({
+      calls: 6,
+      productsPassed: 6,
+      failedCalls: 1,
+      timeoutCalls: 1,
+      degradedCalls: 1,
+      ok: true,
+    });
+
+    const m3 = logs.find((l) => l.evt === 'stage' && l.stage === 'm3');
+    expect(m3).toBeDefined();
+    expect('failedCalls' in m3!).toBe(false);
+    expect('timeoutCalls' in m3!).toBe(false);
+    expect('degradedCalls' in m3!).toBe(false);
+  });
+});

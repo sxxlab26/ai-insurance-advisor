@@ -5,11 +5,15 @@ import { analyzeGaps } from '@/lib/gap';
 import { mergeAnswer } from '@/lib/clarification';
 import { demoProducts } from '@/data/demo-products';
 import { MockCoverageResearchProvider } from '@/lib/coverage-research';
-import { MockProductSemanticMatchingProvider } from '@/lib/product-matching';
+import {
+  MockProductSemanticMatchingProvider,
+  SEMANTIC_MATCH_TIMEOUT_NOTE,
+} from '@/lib/product-matching';
 import type {
   ExistingCoverage,
   ExtractedField,
   InsuranceType,
+  Product,
   StructuredRequirement,
 } from '@/lib/types';
 
@@ -896,5 +900,211 @@ describe('Workflow —— 阶段追踪与整体预算', () => {
       },
     );
     expect(result.status).toBe('completed');
+  });
+
+  // ─────────────────────────────────────────────────────────────
+  // P0-2：M4 阶段的可观测性（失败 / 超时 / 降级计数）
+  // ─────────────────────────────────────────────────────────────
+
+  /** 只让 M4 走真实 provider（其余层用 mock），这样 workflow 注入的观测器才会被触发 */
+  const m4OnlyRealProviderDeps = () => ({
+    extractRequirement: async () => requirementFixture(),
+    applyAnswer: async (r: StructuredRequirement) => r,
+    coverageResearchProvider: noopResearch,
+    products: demoProducts,
+  });
+
+  it('P0-2-a. 全部调用失败 → failedCalls 计数、timeoutCalls=0、degradedCalls=通过数，阶段仍 ok', async () => {
+    vi.stubEnv('XINYUN_API_KEY', 'test-key');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({ ok: false, status: 500, text: async () => 'boom' }),
+    );
+
+    const traces: WorkflowStageTrace[] = [];
+    try {
+      await runWorkflow(
+        '我今年24岁，预算一年5000，担心生病住院',
+        undefined,
+        m4OnlyRealProviderDeps(),
+        { onStage: (t) => traces.push(t) },
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+
+    const m4 = traces.find((t) => t.stage === 'm4');
+    expect(m4).toBeDefined();
+    expect(m4!.ok).toBe(true); // 阶段正常结束
+    expect(m4!.llmCalls).toBeGreaterThan(0);
+    expect(m4!.failedCalls).toBe(m4!.llmCalls); // 传输层调用全部失败（并非「语义处理全部失败」）
+    expect(m4!.timeoutCalls).toBe(0); // 非超时失败
+    expect(m4!.degradedCalls).toBe(m4!.productsPassed); // 每个候选都用了降级，但记录仍在
+
+    // 其他阶段日志形状不变：不出现这三个字段
+    for (const t of traces.filter((x) => x.stage !== 'm4')) {
+      expect('failedCalls' in t).toBe(false);
+      expect('timeoutCalls' in t).toBe(false);
+      expect('degradedCalls' in t).toBe(false);
+    }
+  });
+
+  it('P0-2-b. 真实超时 → timeoutCalls 计数（与普通失败区分），阶段仍正常结束', async () => {
+    vi.useFakeTimers();
+    vi.stubEnv('XINYUN_API_KEY', 'test-key');
+    const hangOnAbort = vi.fn(
+      (_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        }),
+    );
+    vi.stubGlobal('fetch', hangOnAbort);
+
+    const traces: WorkflowStageTrace[] = [];
+    try {
+      const pending = runWorkflow(
+        '我今年24岁，预算一年5000，担心生病住院',
+        undefined,
+        m4OnlyRealProviderDeps(),
+        { onStage: (t) => traces.push(t) },
+      );
+      // 覆盖 M4 的两波（并发 4 + 2）：每波都会撞满单次超时
+      await vi.advanceTimersByTimeAsync(400_000);
+      const result = await pending;
+      expect(result.status).toBe('completed');
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+
+    const m4 = traces.find((t) => t.stage === 'm4');
+    expect(m4).toBeDefined();
+    expect(m4!.ok).toBe(true);
+    expect(m4!.llmCalls).toBeGreaterThan(0);
+    expect(m4!.failedCalls).toBe(m4!.llmCalls);
+    expect(m4!.timeoutCalls).toBe(m4!.failedCalls); // 全部是超时
+    expect(m4!.degradedCalls).toBe(m4!.productsPassed);
+    // 超时不改变 matchStatus 之外的任何东西：记录数与通过数一致
+    expect(m4!.productsPassed).toBe(m4!.llmCalls);
+  });
+
+  // ─────────────────────────────────────────────────────────────
+  // P0-2-c：混合场景（线上真实故障形态）
+  //
+  // 前两条用例都是「全部失败」，无法区分「三个计数是否互相串写」——
+  // 把 failedCalls / timeoutCalls / degradedCalls 写成同一个变量也能通过。
+  // 本条固定 6 个候选、5 成功 + 1 真实超时（走 completeText 的 90s AbortController），
+  // 计数必须由 workflow 的观测器实际累加，不接受 mock 出来的 trace。
+  // ─────────────────────────────────────────────────────────────
+
+  /** 6 个同险种候选：只改 id / 名称；年龄、职业、地区都不构成淘汰条件 */
+  function sixMedicalProducts(): Product[] {
+    const base = demoProducts.find((p) => p.insuranceType === '医疗险')!;
+    return Array.from({ length: 6 }, (_, i) => ({
+      ...base,
+      id: `m4-mix-${i}`,
+      name: `混合场景医疗险${i}`,
+      ageRange: { min: 18, max: 60 },
+      occupationExclusions: [],
+      active: true,
+    }));
+  }
+
+  it('P0-2-c. 混合场景：6 次调用中 1 次超时 → failed/timeout/degraded 各 1，其余 5 个结果不受影响', async () => {
+    vi.useFakeTimers();
+    vi.stubEnv('XINYUN_API_KEY', 'test-key');
+
+    // 只让「混合场景医疗险0」这一次调用挂住不动，其余 5 次立即返回正常结果。
+    // 请求体里带产品事实（含名称），因此可以精确选中要超时的产品。
+    const TIMEOUT_PRODUCT_NAME = '混合场景医疗险0';
+    const fetchMock = vi.fn((_url: string, init: RequestInit) => {
+      if (String(init.body).includes(TIMEOUT_PRODUCT_NAME)) {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'));
+          });
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  matchStatus: 'matched',
+                  matchedNeeds: ['medical'],
+                  unmatchedNeeds: [],
+                  evidence: ['覆盖住院医疗'],
+                  unknownAreas: [],
+                }),
+              },
+            },
+          ],
+        }),
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const products = sixMedicalProducts();
+    const traces: WorkflowStageTrace[] = [];
+    let result: Awaited<ReturnType<typeof runWorkflow>> | undefined;
+
+    try {
+      const pending = runWorkflow(
+        '我今年24岁，预算一年5000，担心生病住院',
+        undefined,
+        {
+          extractRequirement: async () => requirementFixture(),
+          applyAnswer: async (r: StructuredRequirement) => r,
+          coverageResearchProvider: noopResearch,
+          products,
+        },
+        { onStage: (t) => traces.push(t) },
+      );
+      // 5 个成功调用在微任务里就返回；只有那 1 个超时需要等满单次超时窗口
+      await vi.advanceTimersByTimeAsync(120_000);
+      result = await pending;
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+
+    // ── 计数口径：全部来自 workflow 的真实观测器 ──
+    const m4 = traces.find((t) => t.stage === 'm4')!;
+    expect(m4.ok).toBe(true); // 阶段没抛错
+    expect(m4.productsPassed).toBe(6); // 6 个都过了硬过滤
+    expect(m4.llmCalls).toBe(6); // 6 次调用真的发出去了
+    expect(fetchMock).toHaveBeenCalledTimes(6); // 与 llmCalls 对得上，非人为构造
+    expect(m4.failedCalls).toBe(1); // 只有 1 次传输层失败
+    expect(m4.timeoutCalls).toBe(1); // 且它就是超时
+    expect(m4.degradedCalls).toBe(1); // 只有 1 个结果用了降级兜底
+
+    // ── 结果完整性：6 条记录一条都不少，顺序与候选一致 ──
+    const matches = result!.matching!.matches;
+    expect(matches).toHaveLength(6);
+    expect(matches.map((m) => m.productId)).toEqual(products.map((p) => p.id));
+
+    // ── 超时产品：uncertain + 显式超时说明 + 绝不判 not_matched + 不伪造证据 ──
+    const timedOut = matches.find((m) => m.productId === 'm4-mix-0')!;
+    expect(timedOut.matchStatus).toBe('uncertain');
+    expect(timedOut.matchStatus).not.toBe('not_matched');
+    expect(timedOut.unknownAreas).toContain(SEMANTIC_MATCH_TIMEOUT_NOTE);
+    expect(timedOut.matchedNeeds).toEqual([]);
+    expect(timedOut.evidence).not.toContain('覆盖住院医疗');
+
+    // ── 其余 5 个：结论与证据与「没有发生超时」时完全一致 ──
+    for (const id of ['m4-mix-1', 'm4-mix-2', 'm4-mix-3', 'm4-mix-4', 'm4-mix-5']) {
+      const m = matches.find((x) => x.productId === id)!;
+      expect(m.matchStatus).toBe('matched');
+      expect(m.matchedNeeds).toEqual(['medical']);
+      expect(m.evidence).toContain('覆盖住院医疗');
+      expect(m.unknownAreas).not.toContain(SEMANTIC_MATCH_TIMEOUT_NOTE);
+    }
   });
 });

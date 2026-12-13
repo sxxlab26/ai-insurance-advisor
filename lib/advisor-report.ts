@@ -6,6 +6,7 @@
  */
 
 import { INSURANCE_TYPE_TO_GAP_TYPE } from '@/lib/gap';
+import { isDegradedMatch } from '@/lib/product-matching';
 import { isFamilySignal } from '@/lib/signal-subject';
 import type {
   AdvisorExistingCoverage,
@@ -120,6 +121,11 @@ function buildUnknowns(
  * 只读取 M4 / M5 的结果，绝不重新计算匹配、也绝不绕过硬过滤：
  * - 传入 candidates（workflow 实际展示的候选）→ 以它为准，保证「下一步」与页面一致；
  * - 未传入（如单元测试）→ 退化为按 M4 matches 推导（not_matched / uncertain 不算候选）。
+ *
+ * 「未完成匹配」的排除规则（P0）：语义匹配超时 / 调用失败时，matchedNeeds 必为空，
+ * 该产品没有任何匹配结论。此时不能仅凭它的险种把它算作「该方向有可查看的候选」——
+ * 否则一个「根本没判断成」的产品会让报告给出「可以去看这款产品」的下一步建议。
+ * 正常完成的 uncertain（模型确实给出了不确定判断）不在此列，行为保持不变。
  */
 function availableProductNeeds(
   matching: ProductMatchingResult,
@@ -129,6 +135,8 @@ function availableProductNeeds(
   if (candidates !== undefined) {
     for (const c of candidates) {
       for (const n of c.matchedNeeds) out.add(n);
+      // 未完成匹配：不因其险种方向触发「查看产品」
+      if (isDegradedMatch(c)) continue;
       // 展示中的产品本身即代表其险种对应的方向，避免 matchedNeeds 为空时文案与页面脱节
       const byType = INSURANCE_TYPE_TO_GAP_TYPE[c.insuranceType];
       if (byType) out.add(byType);
@@ -137,6 +145,8 @@ function availableProductNeeds(
   }
   for (const m of matching.matches) {
     if (m.matchStatus === 'not_matched' || m.matchStatus === 'uncertain') continue;
+    // 防御：未完成匹配永不产生「查看产品」建议（即使未来出现非 uncertain 的降级形态）
+    if (isDegradedMatch(m)) continue;
     for (const n of m.matchedNeeds) out.add(n);
   }
   return out;
